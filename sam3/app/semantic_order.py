@@ -23,6 +23,7 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field
 
 from .color import _delta_e2000, _region_color_stats, _rgb_to_lab, _to_hex
+from .path_area import path_area
 from .svg_path import mask_to_svg_path
 from .svg_raster import rasterize_path
 
@@ -224,15 +225,15 @@ def _prepare_section(image: np.ndarray, section: SemanticOrderSection,
     xy, r = _parse_label_pos(section.label_pos)
     raster = rasterize_path(section.path or "", width, height)
     crop = None
-    area = 0
+    # 面积与 cvat contour_size 同口径（几何面积），栅格 mask 只用于取色/覆盖率/包围盒
+    area = path_area(section.path or "")
     color = ""
     dominant_ratio, peak_delta_e = 1.0, 0.0
     box = None
     if raster:
         x0, y0, mask = raster
         m = mask.astype(bool)
-        area = int(m.sum())
-        if area:
+        if m.any():
             crop = (x0, y0, m)
             ys, xs = np.nonzero(m)
             box = np.array([x0 + xs.min(), y0 + ys.min(), x0 + xs.max() + 1, y0 + ys.max() + 1], np.float32)
