@@ -56,6 +56,14 @@ PAIR_BUCKETS = frozenset({"eyes", "eyebrows"})
 PER_LABEL_STAGES = frozenset({"decor", "apparel"})
 # 这些阶段合并要求空间相邻；脸/头发/装饰本身紧凑或天然成对（左右耳环），不加约束
 SPATIAL_MERGE_STAGES = frozenset({"body", "apparel", "other", "background"})
+# 小区块首尾约束（与 cvat serializers 提交校验对齐，位置从 1 起，不含首个空组）：
+# 有色组 >= EDGE_MIN_GROUPS 才生效；含小区块的组不进前/后 EDGE_NO_SMALL 个，且不连续超过 MAX_SMALL_RUN 个；
+# 前/后 EDGE_SPAN 个组的 section 数不超过 EDGE_MAX_SECTIONS
+EDGE_MIN_GROUPS = 12
+EDGE_NO_SMALL = 5
+MAX_SMALL_RUN = 2
+EDGE_SPAN = 10
+EDGE_MAX_SECTIONS = 10
 
 
 class SemanticOrderSection(BaseModel):
@@ -123,6 +131,12 @@ class SemanticOrderRequest(BaseModel):
     max_sections_per_group: int | None = Field(
         None, ge=1,
         description="每组 section 数上限，所有阶段统一；相近色合并不会超过它，hex 全等的超出时按空间就近拆成几组（同色，各自参与排序）；不传不限制")
+    detect_contour_size: float | None = Field(
+        None, ge=0,
+        description="小区块面积门槛（像素），面积 <= 此值的 section 算小区块；> 0 时启用："
+                    "全是小区块的组并入别的组（同阶段相邻 → 同阶段 → 全部相邻 → 全部，取颜色最接近）；"
+                    f"有色组 >= {EDGE_MIN_GROUPS} 时，含小区块的组不进前/后 {EDGE_NO_SMALL} 个且不连续 {MAX_SMALL_RUN + 1} 个，"
+                    f"前/后 {EDGE_SPAN} 个组 section 数超过 {EDGE_MAX_SECTIONS} 时按空间拆开；不传/null/0 关闭")
     debug: bool = Field(
         False,
         description="False：section 原样返回，组只有 id/delegate_color/section_list；"
@@ -581,6 +595,120 @@ def _order_sweep(stage_groups: list[list[_Group]], tail: _Group | None, tol_px: 
     return out
 
 
+def _absorb_small_groups(by_stage: dict[str, list[_Group]], is_small: Callable[[_Sec], bool],
+                         gap_px: float, max_sections: int) -> None:
+    """全是小区块的组并入别的组：同阶段相邻 → 同阶段 → 全部阶段相邻 → 全部阶段，各档取颜色最接近；目标沿用自己的颜色。"""
+    groups = [g for gs in by_stage.values() for g in gs]
+    victims = sorted((g for g in groups if g.members and all(is_small(s) for s in g.members)),
+                     key=lambda g: g.area)
+    victim_ids = {id(g) for g in victims}
+    for g in victims:
+        targets = [t for t in groups if id(t) not in victim_ids
+                   and (max_sections <= 0 or len(t.members) + len(g.members) <= max_sections)]
+        if not targets:
+            continue
+        lab = _hex_to_lab(g.color)
+        labs = [_hex_to_lab(t.color) for t in targets]
+        de = np.array([float(_delta_e2000(lab, t_lab)) if lab is not None and t_lab is not None else np.inf
+                       for t_lab in labs])
+        near = _gap_to_tail(g, targets) <= gap_px
+        same = np.array([t.stage == g.stage for t in targets])
+        for allowed in (same & near, same, near, np.ones(len(targets), bool)):
+            if allowed.any():
+                target = targets[int(np.where(allowed, de, np.inf).argmin())] if np.isfinite(de[allowed]).any() \
+                    else targets[int(np.flatnonzero(allowed)[0])]
+                break
+        target.members.extend(g.members)
+        by_stage[g.stage].remove(g)
+        groups.remove(g)
+
+
+def _split_keep_large(members: list[_Sec], max_n: int, is_small: Callable[[_Sec], bool]) -> list[list[_Sec]]:
+    """按空间拆成每块 <= max_n，并让每块至少有一个非小区块（全是小区块的组过不了提交校验）。"""
+    if len(members) <= max_n:
+        return [members]
+    k = math.ceil(len(members) / max_n)
+    large = [s for s in members if not is_small(s)]
+    small = [s for s in members if is_small(s)]
+    if len(large) < k:
+        return _split_spatial(members, max_n)
+    chunks = _split_spatial(large, math.ceil(len(large) / k))
+    if len(chunks) < k:
+        return _split_spatial(members, max_n)
+    for s in small:
+        room = [i for i, c in enumerate(chunks) if len(c) < max_n]
+        if not room:
+            return _split_spatial(members, max_n)
+        gaps = [float(_box_gap(s.box[None], np.stack([m.box for m in chunks[i]])).min()) for i in room]
+        chunks[room[int(np.argmin(gaps))]].append(s)
+    return chunks
+
+
+def _split_edges(ordered: list[_Group], is_small: Callable[[_Sec], bool]) -> bool:
+    """前/后 EDGE_SPAN 个位置上 section 数超过 EDGE_MAX_SECTIONS 的组，原地按空间拆开（同色，连续排）。"""
+    changed = False
+    i = 0
+    while i < len(ordered):
+        pos, n = i + 1, len(ordered)
+        g = ordered[i]
+        in_edge = pos <= EDGE_SPAN or pos >= max(n - EDGE_SPAN + 1, EDGE_SPAN + 1)
+        if in_edge and len(g.members) > EDGE_MAX_SECTIONS:
+            chunks = _split_keep_large(g.members, EDGE_MAX_SECTIONS, is_small)
+            ordered[i:i + 1] = [_Group(g.stage, g.label, g.color, c, g.sector) for c in chunks]
+            changed = True
+        i += 1
+    return changed
+
+
+def _place_small_groups(ordered: list[_Group], is_small: Callable[[_Sec], bool]) -> bool:
+    """含小区块的组挪出前/后 EDGE_NO_SMALL 个位置，并打断连续超过 MAX_SMALL_RUN 个的情况；其余尽量保持原顺序。
+
+    前 EDGE_NO_SMALL 个放最靠前的非小组，末尾留最靠后的 EDGE_NO_SMALL 个非小组，中间按原顺序，
+    连续小组到上限时从后面提一个非小组插进来；剩下的非小组只够隔开剩下的小组时，先放小组把非小组留着；
+    非小组不够时尽力而为。
+    """
+
+    def need_large(small_left: int) -> int:
+        return max(0, math.ceil((small_left - MAX_SMALL_RUN) / MAX_SMALL_RUN))
+
+    n = len(ordered)
+    flags = [any(is_small(s) for s in g.members) for g in ordered]
+    large_idx = [i for i in range(n) if not flags[i]]
+    head = large_idx[:EDGE_NO_SMALL]
+    tail = large_idx[EDGE_NO_SMALL:][-EDGE_NO_SMALL:]
+    used = set(head) | set(tail)
+    pending = [i for i in range(n) if i not in used]
+    out = list(head)
+    run = 0
+    small_left = sum(flags[i] for i in pending)
+    large_left = len(pending) - small_left
+    while pending:
+        i = pending[0]
+        if flags[i] and run >= MAX_SMALL_RUN:
+            i = next((k for k in pending if not flags[k]), i)
+        elif not flags[i] and small_left and run < MAX_SMALL_RUN and large_left - 1 < need_large(small_left):
+            i = next(k for k in pending if flags[k])
+        pending.remove(i)
+        small_left -= flags[i]
+        large_left -= not flags[i]
+        out.append(i)
+        run = run + 1 if flags[i] else 0
+    out += tail
+    if out == list(range(n)):
+        return False
+    ordered[:] = [ordered[i] for i in out]
+    return True
+
+
+def _apply_edge_rules(ordered: list[_Group], is_small: Callable[[_Sec], bool], max_rounds: int = 5) -> None:
+    """拆分会让位置后移、挪位会把大组提到前面，两步交替到稳定。"""
+    for _ in range(max_rounds):
+        changed = _split_edges(ordered, is_small)
+        changed = _place_small_groups(ordered, is_small) or changed
+        if not changed:
+            break
+
+
 def build_router(get_model: Callable[[], object]) -> APIRouter:
     router = APIRouter()
 
@@ -651,6 +779,16 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
                 sector=sector,
                 max_sections=req.max_sections_per_group or 0))
 
+        small_px = req.detect_contour_size or 0
+
+        def is_small(s: _Sec) -> bool:
+            return 0 < s.area <= small_px
+
+        if small_px > 0:
+            for sec, _, _ in assigned:
+                sec.item["small"] = is_small(sec)
+            _absorb_small_groups(by_stage, is_small, req.merge_gap_ratio * diag, req.max_sections_per_group or 0)
+
         tail = None
         tol_px = req.order_tolerance_ratio * diag
         ordered_all: list[_Group] = []
@@ -681,6 +819,9 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
                 ordered_all.extend(ordered)
                 if ordered:
                     tail = ordered[-1]
+
+        if small_px > 0 and len(ordered_all) >= EDGE_MIN_GROUPS:
+            _apply_edge_rules(ordered_all, is_small)
 
         results = [SemanticOrderGroupOut(id=req.group_list[0].id, delegate_color="", section_list=[])]
         for g in ordered_all:
