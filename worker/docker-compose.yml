@@ -12,10 +12,12 @@ services:
       GPU_WORKER_TOKEN: ${GPU_WORKER_TOKEN:?需要 GPU_WORKER_TOKEN}
       WATERMARK_URL: ${WATERMARK_URL-http://wmdetect-api:8000}
       SAM3_URL: ${SAM3_URL-http://sam3-api:8000}
+      # 云端白名单加上 birefnet 后再设，例如 http://birefnet-api:8000。留空则不上报。
+      BIREFNET_URL: ${BIREFNET_URL-}
     networks:
       - gpu-net
 
-# 首次部署先执行 docker network create gpu-net；wmdetect、sam3 也挂在这个网络上
+# 首次部署先执行 docker network create gpu-net；wmdetect、sam3、birefnet 也挂在这个网络上
 networks:
   gpu-net:
     name: gpu-net

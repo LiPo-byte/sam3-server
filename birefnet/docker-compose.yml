@@ -1,0 +1,36 @@
+services:
+  birefnet:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-sam3-base:torch2.11-cu128}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: birefnet-api:latest
+    container_name: birefnet-api
+    restart: unless-stopped
+    ports:
+      - "${BIREFNET_PORT:-32101}:8000"
+    environment:
+      BIREFNET_MODEL_PATH: /models/BiRefNet
+    volumes:
+      - ${BIREFNET_MODEL_DIR:-/data/models/BiRefNet}:/models/BiRefNet:ro
+    networks:
+      - gpu-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+networks:
+  gpu-net:
+    name: gpu-net
+    external: true

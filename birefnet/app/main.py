@@ -1,0 +1,85 @@
+import base64
+import binascii
+import io
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
+
+from .model_handler import BiRefNetSegmenter
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+logger = logging.getLogger("birefnet")
+
+state: dict = {}
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    model_path = os.environ.get("BIREFNET_MODEL_PATH", "/models/BiRefNet")
+    state["model"] = BiRefNetSegmenter(model_path, device=os.environ.get("BIREFNET_DEVICE") or None)
+    yield
+    state.clear()
+
+
+app = FastAPI(title="BiRefNet Matting API", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[o.strip() for o in os.environ.get("BIREFNET_CORS_ORIGINS", "*").split(",")],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+
+class MattingRequest(BaseModel):
+    image: str = Field(..., description="base64 encoded image, data URL prefix is allowed")
+
+
+class MattingResponse(BaseModel):
+    width: int
+    height: int
+    elapsed_ms: int
+    foreground: str = Field(..., description="base64 PNG, subject with alpha")
+    background: str = Field(..., description="base64 PNG, original pixels with the subject punched out")
+
+
+def _decode_image(data: str) -> Image.Image:
+    if data.startswith("data:"):
+        data = data.split(",", 1)[-1]
+    try:
+        return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
+    except (binascii.Error, UnidentifiedImageError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=f"invalid image: {e}")
+
+
+def _encode_png(image: Image.Image) -> str:
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+@app.get("/health")
+def health():
+    model = state.get("model")
+    return {"status": "ok" if model else "loading", "device": model.device if model else None}
+
+
+@app.post("/matting", response_model=MattingResponse)
+def matting(req: MattingRequest):
+    image = _decode_image(req.image)
+    start = time.time()
+    foreground, background = state["model"].separate(image)
+    elapsed_ms = int((time.time() - start) * 1000)
+    logger.info("matting %dx%d %dms", image.width, image.height, elapsed_ms)
+    return MattingResponse(
+        width=image.width,
+        height=image.height,
+        elapsed_ms=elapsed_ms,
+        foreground=_encode_png(foreground),
+        background=_encode_png(background),
+    )
