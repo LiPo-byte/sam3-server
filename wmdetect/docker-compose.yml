@@ -12,6 +12,7 @@ services:
       - "${WM_PORT:-32102}:8000"
     environment:
       WM_MODEL_PATH: /models/convnext-tiny_watermarks_detector.pth
+      WM_CORNER_RATIO: "0.3"
     volumes:
       - ${WM_MODEL_DIR:-/data/models/watermark}:/models:ro
     networks:
