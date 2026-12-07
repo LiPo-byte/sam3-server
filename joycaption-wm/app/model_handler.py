@@ -66,24 +66,45 @@ class JoyCaptionWatermark:
 
     def classify(self, image: Image.Image) -> tuple[int, float]:
         """Return (label, score). label 1 is watermarked, 0 is clean."""
-        side = max(image.size)
-        padded = Image.new("RGB", (side, side), (128, 128, 128))
-        padded.paste(image, (0, 0))
-        # Bicubic matches the upstream preprocessing the classifier was tuned on
-        pixels = TVF.pil_to_tensor(padded.resize((OWL_SIZE, OWL_SIZE), Image.BICUBIC)) / 255.0
-        pixels = TVF.normalize(pixels, CLIP_MEAN, CLIP_STD).unsqueeze(0).to(self.device)
+        return self.classify_batch([image])[0]
+
+    def classify_batch(self, images: list[Image.Image], batch_size: int = 4) -> list[tuple[int, float]]:
+        """classify() for several images, run batch_size at a time to bound GPU memory."""
+        tensors = []
+        for image in images:
+            side = max(image.size)
+            padded = Image.new("RGB", (side, side), (128, 128, 128))
+            padded.paste(image, (0, 0))
+            # Bicubic matches the upstream preprocessing the classifier was tuned on
+            pixels = TVF.pil_to_tensor(padded.resize((OWL_SIZE, OWL_SIZE), Image.BICUBIC)) / 255.0
+            tensors.append(TVF.normalize(pixels, CLIP_MEAN, CLIP_STD))
+
+        results = []
         with self._lock, torch.inference_mode(), torch.autocast(self.device, dtype=torch.bfloat16):
-            probs = F.softmax(self.classifier(pixels).float(), dim=1)[0]
-        label = int(torch.argmax(probs).item())
-        return label, round(float(probs[label]), 4)
+            for i in range(0, len(tensors), batch_size):
+                batch = torch.stack(tensors[i:i + batch_size]).to(self.device)
+                for probs in F.softmax(self.classifier(batch).float(), dim=1):
+                    label = int(torch.argmax(probs).item())
+                    results.append((label, round(float(probs[label]), 4)))
+        return results
 
     def detect_boxes(self, image: Image.Image, conf: float, imgsz: int, augment: bool) -> list[tuple[list[int], float]]:
         """Return [(box[x1, y1, x2, y2], score)] from the YOLO model, empty when it is disabled."""
+        return self.detect_boxes_batch([image], conf, imgsz, augment)[0]
+
+    def detect_boxes_batch(self, images: list[Image.Image], conf: float, imgsz: int, augment: bool,
+                           batch_size: int = 4) -> list[list[tuple[list[int], float]]]:
+        """detect_boxes() for several images; each list holds boxes in that image's own pixels."""
         if self.yolo is None:
-            return []
+            return [[] for _ in images]
+        results = []
         with self._lock:
-            result = self.yolo(image, imgsz=imgsz, conf=conf, iou=0.5, augment=augment,
-                               device=self.device, verbose=False)[0]
-        boxes = result.boxes.xyxy.cpu().tolist()
-        scores = result.boxes.conf.cpu().tolist()
-        return [([round(v) for v in box], round(score, 4)) for box, score in zip(boxes, scores)]
+            for i in range(0, len(images), batch_size):
+                results += self.yolo(images[i:i + batch_size], imgsz=imgsz, conf=conf, iou=0.5,
+                                     augment=augment, device=self.device, verbose=False)
+        out = []
+        for result in results:
+            boxes = result.boxes.xyxy.cpu().tolist()
+            scores = result.boxes.conf.cpu().tolist()
+            out.append([([round(v) for v in box], round(score, 4)) for box, score in zip(boxes, scores)])
+        return out

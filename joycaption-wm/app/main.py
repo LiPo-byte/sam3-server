@@ -42,10 +42,19 @@ app.add_middleware(
 class DetectRequest(BaseModel):
     image: str = Field(..., description="base64 encoded image, data URL prefix is allowed")
     boxes: bool = Field(True, description="also run YOLO to locate watermarks")
+    corner_ratio: float = Field(0.2, gt=0, le=0.5, description="corner crop side as a fraction of the short side")
 
 
 class WatermarkBox(BaseModel):
     box: list[int]
+    score: float
+
+
+class CornerResult(BaseModel):
+    corner: str
+    box: list[int]
+    watermarked: bool
+    label: int
     score: float
 
 
@@ -57,6 +66,7 @@ class DetectResponse(BaseModel):
     label: int
     score: float
     boxes: list[WatermarkBox]
+    corners: list[CornerResult]
 
 
 def _decode_image(data: str) -> Image.Image:
@@ -66,6 +76,23 @@ def _decode_image(data: str) -> Image.Image:
         return Image.open(io.BytesIO(base64.b64decode(data))).convert("RGB")
     except (binascii.Error, UnidentifiedImageError, ValueError) as e:
         raise HTTPException(status_code=400, detail=f"invalid image: {e}")
+
+
+def _corner_boxes(width: int, height: int, ratio: float) -> dict[str, tuple[int, int, int, int]]:
+    """Square crops of the four corners; side is `ratio` of the short side.
+
+    The models shrink their input to about 1000px, so a corner crop keeps a small
+    mark large enough to see where a full-image resize would shrink it to a few pixels.
+    ratio <= 0.5 keeps the corners from overlapping.
+    """
+    side = max(1, int(round(min(width, height) * ratio)))
+    side = min(side, width, height)
+    return {
+        "tl": (0, 0, side, side),
+        "tr": (width - side, 0, width, side),
+        "bl": (0, height - side, side, height),
+        "br": (width - side, height - side, width, height),
+    }
 
 
 @app.get("/health")
@@ -83,24 +110,42 @@ def detect(req: DetectRequest):
     image = _decode_image(req.image)
     model = state["model"]
     start = time.time()
-    label, score = model.classify(image)
+    regions = _corner_boxes(image.width, image.height, req.corner_ratio)
+    crops = [image.crop(r) for r in regions.values()]
+
+    threshold = float(os.environ.get("JW_THRESHOLD", "0.5"))
+    corners = [
+        CornerResult(corner=name, box=list(region), watermarked=bool(label) and score > threshold,
+                     label=label, score=score)
+        for (name, region), (label, score) in zip(regions.items(), model.classify_batch(crops))
+    ]
+    hits = [c for c in corners if c.watermarked]
+    chosen = max(hits or corners, key=lambda c: c.score)
+
     boxes = []
     if req.boxes:
-        boxes = [WatermarkBox(box=box, score=s) for box, s in model.detect_boxes(
-            image,
+        found = model.detect_boxes_batch(
+            crops,
             conf=float(os.environ.get("JW_YOLO_CONF", "0.25")),
             imgsz=int(os.environ.get("JW_YOLO_IMGSZ", "1024")),
             augment=os.environ.get("JW_YOLO_AUGMENT", "1") == "1",
-        )]
+        )
+        boxes = [
+            WatermarkBox(box=[box[0] + x, box[1] + y, box[2] + x, box[3] + y], score=s)
+            for (x, y, _, _), per_crop in zip(regions.values(), found)
+            for box, s in per_crop
+        ]
     elapsed_ms = int((time.time() - start) * 1000)
-    logger.info("detect %dx%d label=%d score=%.4f boxes=%d %dms",
-                image.width, image.height, label, score, len(boxes), elapsed_ms)
+    logger.info("detect %dx%d ratio=%.2f watermarked=%s via %s score=%.4f corners=%s boxes=%d %dms",
+                image.width, image.height, req.corner_ratio, bool(hits), chosen.corner, chosen.score,
+                ",".join(f"{c.corner}:{int(c.watermarked)}" for c in corners), len(boxes), elapsed_ms)
     return DetectResponse(
         width=image.width,
         height=image.height,
         elapsed_ms=elapsed_ms,
-        watermarked=bool(label),
-        label=label,
-        score=score,
+        watermarked=bool(hits),
+        label=1 if hits else 0,
+        score=chosen.score,
         boxes=boxes,
+        corners=corners,
     )
