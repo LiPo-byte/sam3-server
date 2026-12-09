@@ -13,6 +13,7 @@ services:
     environment:
       DEPTH_MODEL_PATH: /models/depth-anything-v2
       DEPTH_DEVICE: ${DEPTH_DEVICE:-cuda}
+      DEPTH_CORS_ORIGINS: ${DEPTH_CORS_ORIGINS:-*}
     volumes:
       - type: bind
         source: ${DEPTH_MODEL_DIR:-/data/models/depth-anything-v2}

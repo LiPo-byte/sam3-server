@@ -21,7 +21,10 @@ curl -fsS http://localhost:32104/health
 
 默认权重目录为 `/data/models/depth-anything-v2`，下载用户需要对此目录有写权限。
 如需改目录，先 `export DEPTH_MODEL_DIR=/你的/模型目录`，再执行下载和启动命令。
-宿主机端口可通过 `DEPTH_PORT` 修改。
+下载中断后重新执行脚本会断点续传；访问 Hugging Face 较慢时可用
+`HF_ENDPOINT=https://hf-mirror.com bash scripts/download_model.sh`。
+宿主机端口可通过 `DEPTH_PORT` 修改。浏览器测试页需要跨域访问，默认允许所有来源；
+如需限制，启动前设置 `DEPTH_CORS_ORIGINS`（多个来源用逗号分隔）。
 
 ## API
 
