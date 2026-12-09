@@ -23,10 +23,12 @@ class DepthEstimator:
         )
         self.model.to(self.device).eval()
 
-    def predict(self, image: Image.Image) -> np.ndarray:
+    def predict(self, image: Image.Image, input_size: int = 518) -> np.ndarray:
         """Return relative depth scores (H, W), with higher scores closer."""
         with self._lock, torch.inference_mode():
-            inputs = self.processor(images=image, return_tensors="pt").to(self.device)
+            inputs = self.processor(
+                images=image, size={"height": input_size, "width": input_size}, return_tensors="pt",
+            ).to(self.device)
             outputs = self.model(**inputs)
             depth = self.processor.post_process_depth_estimation(
                 outputs, target_sizes=[(image.height, image.width)],

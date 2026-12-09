@@ -30,9 +30,11 @@ curl -fsS http://localhost:32104/health
 
 - `GET /health`：模型加载成功后返回 `{"status":"ok","device":"cuda"}`。
 - `POST /depth`：请求 JSON 为 `{"image":"<图片的 Base64>"}`，也接受 Base64 data URL。
+  可选 `input_size`（默认 `518`，可选 `518`–`1036` 之间 14 的倍数，如 `770`、`1036`）：
+  模型推理时图片短边的大致尺寸，越大边缘越精细，但更慢、更占显存。
   响应是与图片像素尺寸一致的 16 位灰度 PNG（`Content-Type: image/png`）。**越亮越近**；
   只在同一张图内比较，不表示米数，也不识别物体。坐标对应图片文件实际存储的像素，不自动应用 EXIF 旋转。
 
 ```bash
-python3 test/request.py /path/to/photo.jpg --out depth.png
+python3 test/request.py /path/to/photo.jpg --out depth.png --input-size 770
 ```

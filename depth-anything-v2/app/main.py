@@ -33,6 +33,10 @@ app.add_middleware(
 
 class DepthRequest(BaseModel):
     image: str = Field(..., description="Base64 image or a base64 data URL")
+    input_size: int = Field(
+        518, ge=518, le=1036, multiple_of=14,
+        description="model input size for the shorter side; larger is finer but slower",
+    )
 
 
 def decode_image(data: str) -> Image.Image:
@@ -74,5 +78,5 @@ def health(request: Request):
 )
 def estimate_depth(body: DepthRequest, request: Request):
     image = decode_image(body.image)
-    depth = request.app.state.model.predict(image)
+    depth = request.app.state.model.predict(image, body.input_size)
     return Response(content=encode_depth_png(depth), media_type="image/png")

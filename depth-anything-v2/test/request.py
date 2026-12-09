@@ -12,9 +12,13 @@ def main():
     parser.add_argument("image", type=Path)
     parser.add_argument("--url", default="http://localhost:32104")
     parser.add_argument("--out", type=Path, default=Path("depth.png"))
+    parser.add_argument("--input-size", type=int, default=518, help="518, 770 or 1036; larger is finer but slower")
     args = parser.parse_args()
 
-    payload = json.dumps({"image": base64.b64encode(args.image.read_bytes()).decode("ascii")})
+    payload = json.dumps({
+        "image": base64.b64encode(args.image.read_bytes()).decode("ascii"),
+        "input_size": args.input_size,
+    })
     request = urllib.request.Request(
         f"{args.url.rstrip('/')}/depth",
         data=payload.encode("utf-8"),
