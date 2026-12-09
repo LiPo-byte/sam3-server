@@ -1,0 +1,35 @@
+# Depth Anything V2 Small
+
+输入整张图片，输出每个像素的相对远近。服务使用官方
+[Small Transformers 权重](https://huggingface.co/depth-anything/Depth-Anything-V2-Small-hf)
+（约 99 MB，Apache 2.0），启动时从本地加载，不需要联网或 Hugging Face Token。
+
+## 部署
+
+在 NVIDIA GPU 服务器上，从 `depth-anything-v2/` 目录执行。需要与 Hi-SAM
+相同的 `sam3-base:torch2.11-cu128` 镜像、带 GPU 支持的 Docker Compose，以及
+已有的 `gpu-net` 网络。基础镜像尚未构建时，按 `../base/build.sh` 中的说明构建。
+
+```bash
+# 仅在 gpu-net 尚不存在时创建
+docker network inspect gpu-net >/dev/null 2>&1 || docker network create gpu-net
+
+bash scripts/download_model.sh
+docker compose up -d --build
+curl -fsS http://localhost:32104/health
+```
+
+默认权重目录为 `/data/models/depth-anything-v2`，下载用户需要对此目录有写权限。
+如需改目录，先 `export DEPTH_MODEL_DIR=/你的/模型目录`，再执行下载和启动命令。
+宿主机端口可通过 `DEPTH_PORT` 修改。
+
+## API
+
+- `GET /health`：模型加载成功后返回 `{"status":"ok","device":"cuda"}`。
+- `POST /depth`：请求 JSON 为 `{"image":"<图片的 Base64>"}`，也接受 Base64 data URL。
+  响应是与图片像素尺寸一致的 16 位灰度 PNG（`Content-Type: image/png`）。**越亮越近**；
+  只在同一张图内比较，不表示米数，也不识别物体。坐标对应图片文件实际存储的像素，不自动应用 EXIF 旋转。
+
+```bash
+python3 test/request.py /path/to/photo.jpg --out depth.png
+```

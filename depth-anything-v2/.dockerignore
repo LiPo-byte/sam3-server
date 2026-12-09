@@ -1,0 +1,6 @@
+test/
+scripts/
+models/
+README.md
+**/__pycache__/
+*.pyc
