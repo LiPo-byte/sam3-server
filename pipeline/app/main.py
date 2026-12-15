@@ -89,8 +89,12 @@ def main(req: MainRequest):
 
     start = time.time()
     sampler = Sampler(np.asarray(image), req.sampling, req.inset, req.trim_dark, req.trim_bright)
-    groups = []
     sampled = 0
+    groups = [{
+        "id": sampled,
+        "delegate_color": '',
+        "section_list": [],
+    }]
     raw_groups = req.config["group_list"]
     for group, raw_group in zip(config.group_list, raw_groups):
         # Groups without sections (e.g. the id 0 placeholder head) are kept unchanged in place.
