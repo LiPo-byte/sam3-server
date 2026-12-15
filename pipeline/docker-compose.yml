@@ -11,6 +11,8 @@ services:
       - "${PIPELINE_PORT:-32105}:8000"
     environment:
       PIPELINE_CORS_ORIGINS: ${PIPELINE_CORS_ORIGINS:-*}
+      DEPTH_URL: ${DEPTH_URL:-http://depth-anything-v2-api:8000}
+      DEPTH_TIMEOUT: ${DEPTH_TIMEOUT:-40}
     networks:
       - gpu-net
     healthcheck:
