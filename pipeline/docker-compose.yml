@@ -9,6 +9,8 @@ services:
     restart: unless-stopped
     ports:
       - "${PIPELINE_PORT:-32105}:8000"
+    environment:
+      PIPELINE_CORS_ORIGINS: ${PIPELINE_CORS_ORIGINS:-*}
     networks:
       - gpu-net
     healthcheck:
