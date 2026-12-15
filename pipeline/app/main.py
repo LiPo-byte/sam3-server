@@ -90,17 +90,23 @@ def main(req: MainRequest):
     start = time.time()
     sampler = Sampler(np.asarray(image), req.sampling, req.inset, req.trim_dark, req.trim_bright)
     groups = []
+    sampled = 0
     raw_groups = req.config["group_list"]
     for group, raw_group in zip(config.group_list, raw_groups):
+        # Groups without sections (e.g. the id 0 placeholder head) are kept unchanged in place.
+        if not group.section_list:
+            groups.append(raw_group)
+            continue
         for section, raw_section in zip(group.section_list, raw_group.get("section_list") or []):
+            sampled += 1
             groups.append({
-                "id": len(groups) + 1,
+                "id": sampled,
                 "delegate_color": sampler.sample(section.path, section.label_pos),
                 "section_list": [raw_section],
             })
 
     elapsed_ms = int((time.time() - start) * 1000)
     logger.info("main %dx%d sampling=%s sections=%d empty=%d %dms",
-                image.width, image.height, req.sampling, len(groups),
-                sum(not g["delegate_color"] for g in groups), elapsed_ms)
+                image.width, image.height, req.sampling, sampled,
+                sum(bool(g.get("section_list")) and not g.get("delegate_color") for g in groups), elapsed_ms)
     return {**req.config, "group_list": groups}
