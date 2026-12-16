@@ -4,6 +4,7 @@ import io
 import os
 from contextlib import asynccontextmanager
 
+import cv2
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
@@ -55,15 +56,11 @@ def decode_image(data: str) -> Image.Image:
 
 
 def encode_depth_png(depth: np.ndarray) -> bytes:
-    low, high = float(depth.min()), float(depth.max())
-    if high == low:
-        pixels = np.zeros(depth.shape, dtype=np.uint16)
-    else:
-        scaled = np.clip((depth - low) / (high - low), 0.0, 1.0)
-        pixels = np.rint(scaled * 65535).astype(np.uint16)
-
+    """8-bit inferno PNG at the image size. Yellow is nearer; 2nd/98th percentiles keep outliers from flattening it."""
+    gray = np.rint(normalize_depth(depth) * 255).astype(np.uint8)
+    colored = cv2.cvtColor(cv2.applyColorMap(gray, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
     buffer = io.BytesIO()
-    Image.fromarray(pixels).save(buffer, format="PNG")
+    Image.fromarray(colored).save(buffer, format="PNG")
     return buffer.getvalue()
 
 
