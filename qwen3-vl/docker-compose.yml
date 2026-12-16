@@ -14,7 +14,6 @@ services:
       QWEN_VL_MODEL_PATH: /models/Qwen3-VL-4B-Instruct
       QWEN_VL_DEVICE: ${QWEN_VL_DEVICE:-cuda}
       QWEN_VL_CORS_ORIGINS: ${QWEN_VL_CORS_ORIGINS:-*}
-      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-1}
     volumes:
       - type: bind
         source: ${QWEN_VL_MODEL_DIR:-/data/models/Qwen3-VL-4B-Instruct}
@@ -35,7 +34,8 @@ services:
         reservations:
           devices:
             - driver: nvidia
-              count: 1
+              # GPU0 is nearly full with the other services; pin to GPU1 by default.
+              device_ids: ["${QWEN_VL_GPU:-1}"]
               capabilities: [gpu]
 
 networks:
