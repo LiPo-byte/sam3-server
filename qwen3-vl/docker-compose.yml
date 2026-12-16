@@ -1,0 +1,44 @@
+services:
+  qwen3-vl:
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ${BASE_IMAGE:-sam3-base:torch2.11-cu128}
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.org/simple}
+    image: qwen3-vl-api:latest
+    container_name: qwen3-vl-api
+    restart: unless-stopped
+    ports:
+      - "${QWEN_VL_PORT:-32106}:8000"
+    environment:
+      QWEN_VL_MODEL_PATH: /models/Qwen3-VL-4B-Instruct
+      QWEN_VL_DEVICE: ${QWEN_VL_DEVICE:-cuda}
+      QWEN_VL_CORS_ORIGINS: ${QWEN_VL_CORS_ORIGINS:-*}
+      NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-1}
+    volumes:
+      - type: bind
+        source: ${QWEN_VL_MODEL_DIR:-/data/models/Qwen3-VL-4B-Instruct}
+        target: /models/Qwen3-VL-4B-Instruct
+        read_only: true
+        bind:
+          create_host_path: false
+    networks:
+      - gpu-net
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 180s
+      retries: 3
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+networks:
+  gpu-net:
+    name: gpu-net
+    external: true
