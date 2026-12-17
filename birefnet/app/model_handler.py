@@ -3,6 +3,7 @@ import os
 import threading
 import time
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
@@ -70,6 +71,21 @@ class BiRefNetSegmenter:
         logger.info("BiRefNet loaded from %s on %s (%s) in %.1fs",
                     model_path, self.device, self.dtype, time.time() - start)
 
+    def _predict_mask(self, rgb: Image.Image) -> Image.Image:
+        """Subject probability as an L image at the original size. Caller holds the lock and inference_mode."""
+        batch = self.transform(rgb).unsqueeze(0).to(self.device, self.dtype)
+        output = self.model(batch)
+        pred = output[-1] if isinstance(output, (list, tuple)) else output
+        pred = pred.sigmoid().float().cpu()[0].squeeze()
+        return transforms.ToPILImage()(pred).resize(rgb.size)
+
+    def subject_mask(self, image: Image.Image) -> np.ndarray:
+        """Subject probability (H, W) in 0-1 at the original size, the same mask /matting uses as alpha."""
+        rgb = image.convert("RGB")
+        with self._lock, torch.inference_mode():
+            mask = self._predict_mask(rgb)
+        return np.asarray(mask, dtype=np.float32) / 255
+
     def separate(self, image: Image.Image) -> tuple[Image.Image, Image.Image]:
         """Return (foreground, background) as RGBA images at the original size.
 
@@ -77,12 +93,8 @@ class BiRefNetSegmenter:
         The two alpha channels are complements.
         """
         rgb = image.convert("RGB")
-        batch = self.transform(rgb).unsqueeze(0).to(self.device, self.dtype)
         with self._lock, torch.inference_mode():
-            output = self.model(batch)
-            pred = output[-1] if isinstance(output, (list, tuple)) else output
-            pred = pred.sigmoid().float().cpu()[0].squeeze()
-            mask = transforms.ToPILImage()(pred).resize(rgb.size)
+            mask = self._predict_mask(rgb)
             foreground_rgb = _refine_foreground(rgb, mask, self.device)
 
         foreground = foreground_rgb.convert("RGBA")
