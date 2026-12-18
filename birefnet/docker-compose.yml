@@ -12,8 +12,9 @@ services:
       - "${BIREFNET_PORT:-32101}:8000"
     environment:
       BIREFNET_MODEL_PATH: /models/BiRefNet
+      BIREFNET_MAX_SIDE: ${BIREFNET_MAX_SIDE:-1024}
     volumes:
-      - ${BIREFNET_MODEL_DIR:-/data/models/BiRefNet}:/models/BiRefNet:ro
+      - ${BIREFNET_MODEL_DIR:-/data/models/BiRefNet_dynamic}:/models/BiRefNet:ro
     networks:
       - gpu-net
     healthcheck:

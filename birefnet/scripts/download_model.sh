@@ -1,12 +1,13 @@
 #!/bin/bash
-# Download ZhengPeng7/BiRefNet into a host directory.
+# Download ZhengPeng7/BiRefNet_dynamic into a host directory.
 # The snapshot includes the custom modeling code (trust_remote_code) and model.safetensors.
 # Build first: docker compose build
-# Usage: ./scripts/download_model.sh [target_dir]   (default: /data/models/BiRefNet)
+# Usage: ./scripts/download_model.sh [target_dir]   (default: /data/models/BiRefNet_dynamic)
 
 set -eu
 
-MODEL_DIR="${1:-/data/models/BiRefNet}"
+MODEL_DIR="${1:-/data/models/BiRefNet_dynamic}"
+REPO="${BIREFNET_REPO:-ZhengPeng7/BiRefNet_dynamic}"
 IMAGE="${BIREFNET_IMAGE:-birefnet-api:latest}"
 HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"
 
@@ -19,13 +20,16 @@ fi
 
 docker run --rm -i \
     -e HF_ENDPOINT="$HF_ENDPOINT" \
+    -e BIREFNET_REPO="$REPO" \
     -v "$MODEL_DIR":/out \
     --entrypoint python \
     "$IMAGE" - <<'PY'
+import os
+
 from huggingface_hub import snapshot_download
 
 path = snapshot_download(
-    repo_id="ZhengPeng7/BiRefNet",
+    repo_id=os.environ["BIREFNET_REPO"],
     local_dir="/out",
     allow_patterns=["*.py", "*.json", "*.safetensors"],
 )
