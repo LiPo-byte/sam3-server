@@ -19,7 +19,7 @@ logger = logging.getLogger("qwen3-vl")
 
 state: dict = {}
 
-DEFAULT_PROMPT = """你是一个图像分析助手。请分析这张涂色图，列出画面中所有独立的物体，用于后续的图像分割。
+DEFAULT_PROMPT = """你是一个图像分析助手。请分析这张涂色图，用于后续的图像分割。
 
 要求：
 1. 物体名必须是英文、单数、小写的短名词，1 到 2 个单词，例如 dog、tree、cloud、hot air balloon。
