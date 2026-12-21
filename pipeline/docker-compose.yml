@@ -13,6 +13,14 @@ services:
       PIPELINE_CORS_ORIGINS: ${PIPELINE_CORS_ORIGINS:-*}
       DEPTH_URL: ${DEPTH_URL:-http://depth-anything-v2-api:8000}
       DEPTH_TIMEOUT: ${DEPTH_TIMEOUT:-40}
+      QWEN3VL_URL: ${QWEN3VL_URL:-http://qwen3-vl-api:8000}
+      QWEN3VL_TIMEOUT: ${QWEN3VL_TIMEOUT:-40}
+      HISAM_URL: ${HISAM_URL:-http://hisam-api:8000}
+      HISAM_TIMEOUT: ${HISAM_TIMEOUT:-40}
+      BIREFNET_URL: ${BIREFNET_URL:-http://birefnet-api:8000}
+      BIREFNET_TIMEOUT: ${BIREFNET_TIMEOUT:-40}
+      SAM3_URL: ${SAM3_URL:-http://sam3-api:8000}
+      SAM3_TIMEOUT: ${SAM3_TIMEOUT:-40}
     networks:
       - gpu-net
     healthcheck:

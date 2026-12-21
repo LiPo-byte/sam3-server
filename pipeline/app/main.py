@@ -15,14 +15,29 @@ from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .recolor import Sampler
+from .svg_raster import rasterize_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logger = logging.getLogger("pipeline")
 
-DEPTH_URL = os.environ.get("DEPTH_URL", "http://depth-anything-v2-api:8000").rstrip("/")
+# DEPTH_URL = os.environ.get("DEPTH_URL", "http://depth-anything-v2-api:8000").rstrip("/")
+# QWEN3VL_URL = os.environ.get("QWEN3VL_URL", "http://qwen3-vl-api:8000").rstrip("/")
+# HISAM_URL = os.environ.get("HISAM_URL", "http://hisam-api:8000").rstrip("/")
+# BIREFNET_URL = os.environ.get("BIREFNET_URL", "http://birefnet-api:8000").rstrip("/")
+# SAM3_URL = os.environ.get("SAM3_URL", "http://sam3-api:8000").rstrip("/")
+DEPTH_URL = os.environ.get("DEPTH_URL", "http://192.168.1.106:32104").rstrip("/")
+QWEN3VL_URL = os.environ.get("QWEN3VL_URL", "http://192.168.1.106:32106").rstrip("/")
+HISAM_URL = os.environ.get("HISAM_URL", "http://192.168.1.106:32103").rstrip("/")
+BIREFNET_URL = os.environ.get("BIREFNET_URL", "http://192.168.1.106:32101").rstrip("/")
+SAM3_URL = os.environ.get("SAM3_URL", "http://192.168.1.106:32100").rstrip("/")
 # Must stay below the gpu-worker forward timeout (50s by default).
 DEPTH_TIMEOUT = float(os.environ.get("DEPTH_TIMEOUT", "40"))
-
+QWEN3VL_TIMEOUT = float(os.environ.get("QWEN3VL_TIMEOUT", "40"))
+HISAM_TIMEOUT = float(os.environ.get("HISAM_TIMEOUT", "40"))
+BIREFNET_TIMEOUT = float(os.environ.get("BIREFNET_TIMEOUT", "40"))
+SAM3_TIMEOUT = float(os.environ.get("SAM3_TIMEOUT", "40"))
+# Tag for label points that fall outside every sam3 mask.
+DEFAULT_TAG = "other"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -73,6 +88,7 @@ class MainRequest(BaseModel):
     trim_dark: float = Field(0.1, ge=0, lt=0.5, description="trimmed only: share of darkest pixels to drop")
     trim_bright: float = Field(0.2, ge=0, lt=0.5, description="trimmed only: share of brightest pixels to drop")
     depth_input_size: int = Field(518, description="passed to depth-anything-v2 as input_size (518-1036, multiple of 14)")
+    qwenvl_max_new_tokens: int = Field(512, ge=32, le=2048, description="passed to qwen3-vl /objects as max_new_tokens")
 
 
 def _decode_image(data: str) -> Image.Image:
@@ -98,9 +114,101 @@ def fetch_depth_sections(client: httpx.Client, image: str, config: dict, input_s
     return resp.json()
 
 
+def fetch_qwenvl_sections(client: httpx.Client, image: str, max_new_tokens: int) -> dict:
+    """Call qwen3-vl /objects with its default prompt; returns {width, height, elapsed_ms, type, subject, objects, raw}."""
+    try:
+        resp = client.post(f"{QWEN3VL_URL}/objects",
+                           json={"image": image, "max_new_tokens": max_new_tokens},
+                           timeout=QWEN3VL_TIMEOUT)
+    except httpx.TimeoutException as e:
+        raise HTTPException(status_code=504, detail="qwenvl sections timed out") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"qwenvl sections unreachable: {e}") from e
+    if not resp.is_success:
+        raise HTTPException(status_code=502, detail=f"qwenvl sections {resp.status_code}: {resp.text[:1000]}")
+    return resp.json()
+
+
+def _label_point(label_pos: str) -> tuple[float, float] | None:
+    try:
+        x, y = (float(v) for v in str(label_pos or "").split()[:2])
+    except ValueError:
+        return None
+    return x, y
+
+
+def fetch_hisam_sections(client: httpx.Client, image: str, points: list[tuple[float, float]]) -> dict:
+    """Call hisam /stroke_hit with default params; returns {width, height, elapsed_ms, cached, hits, path}."""
+    try:
+        resp = client.post(f"{HISAM_URL}/stroke_hit", json={"image": image, "points": points}, timeout=HISAM_TIMEOUT)
+    except httpx.TimeoutException as e:
+        raise HTTPException(status_code=504, detail="hisam stroke_hit timed out") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"hisam stroke_hit unreachable: {e}") from e
+    if not resp.is_success:
+        raise HTTPException(status_code=502, detail=f"hisam stroke_hit {resp.status_code}: {resp.text[:1000]}")
+    return resp.json()
+
+
+def fetch_birefnet_sections(client: httpx.Client, image: str, points: list[tuple[float, float]]) -> dict:
+    """Call birefnet /matting_points with default params; returns {width, height, elapsed_ms, types, scores}."""
+    try:
+        resp = client.post(f"{BIREFNET_URL}/matting_points", json={"image": image, "points": points},
+                           timeout=BIREFNET_TIMEOUT)
+    except httpx.TimeoutException as e:
+        raise HTTPException(status_code=504, detail="birefnet matting_points timed out") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"birefnet matting_points unreachable: {e}") from e
+    if not resp.is_success:
+        raise HTTPException(status_code=502, detail=f"birefnet matting_points {resp.status_code}: {resp.text[:1000]}")
+    return resp.json()
+
+
+def fetch_sam3_sections(client: httpx.Client, image: str, prompts: list[str]) -> dict:
+    """Call sam3 /segment with default params; returns {width, height, elapsed_ms, results: [{prompt, score, box, path}]}."""
+    try:
+        resp = client.post(f"{SAM3_URL}/segment", json={"image": image, "prompts": prompts}, timeout=SAM3_TIMEOUT)
+    except httpx.TimeoutException as e:
+        raise HTTPException(status_code=504, detail="sam3 segment timed out") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"sam3 segment unreachable: {e}") from e
+    if not resp.is_success:
+        raise HTTPException(status_code=502, detail=f"sam3 segment {resp.status_code}: {resp.text[:1000]}")
+    return resp.json()
+
+
+def _tag_points(results: list[dict], points: list[tuple[float, float]], width: int,
+                height: int) -> list[list[dict]]:
+    """Give each result a `tag` (prompt, numbered as prompt_1, prompt_2... when a prompt has several masks)
+    and return, per point, [{tag, score}] of every mask containing it sorted by score desc,
+    [{DEFAULT_TAG, None}] when none does."""
+    counts: dict[str, int] = {}
+    for r in results:
+        counts[r["prompt"]] = counts.get(r["prompt"], 0) + 1
+    seen: dict[str, int] = {}
+    masks = []
+    for r in results:
+        prompt = r["prompt"]
+        seen[prompt] = seen.get(prompt, 0) + 1
+        r["tag"] = f"{prompt}_{seen[prompt]}" if counts[prompt] > 1 else prompt
+        raster = rasterize_path(r.get("path") or "", width, height)
+        if raster is not None and raster[2].any():
+            masks.append((r.get("score"), r["tag"], raster))
+    masks.sort(key=lambda m: -(m[0] or 0))
+
+    tags = []
+    for x, y in points:
+        px, py = int(np.floor(x)), int(np.floor(y))
+        hits = [{"tag": mask_tag, "score": score} for score, mask_tag, (x0, y0, mask) in masks
+                if 0 <= py - y0 < mask.shape[0] and 0 <= px - x0 < mask.shape[1] and mask[py - y0, px - x0]]
+        tags.append(hits or [{"tag": DEFAULT_TAG, "score": None}])
+    return tags
+
+
 @app.get("/health")
 def health():
-    return {"status": "ok", "depth_url": DEPTH_URL}
+    return {"status": "ok", "depth_url": DEPTH_URL, "qwen3vl_url": QWEN3VL_URL, "hisam_url": HISAM_URL,
+            "birefnet_url": BIREFNET_URL, "sam3_url": SAM3_URL}
 
 
 @app.post("/main")
@@ -119,10 +227,36 @@ def main(req: MainRequest, request: Request):
     start = time.time()
     depth_config = fetch_depth_sections(request.app.state.client, req.image, req.config, req.depth_input_size)
     depth_ms = int((time.time() - start) * 1000)
+    qwenvl_start = time.time()
+    qwenvl_config = fetch_qwenvl_sections(request.app.state.client, req.image, req.qwenvl_max_new_tokens)
+    qwenvl_ms = int((time.time() - qwenvl_start) * 1000)
     try:
         config = PaintConfig.model_validate(depth_config)
     except ValidationError as e:
         raise HTTPException(status_code=502, detail=f"depth_sections returned an invalid config: {e}") from e
+
+    # Each section's label_pos is its hit point; sections without a valid one get is_text/mattingType None.
+    label_points = [_label_point(s.label_pos) for g in config.group_list for s in g.section_list]
+    valid_points = [p for p in label_points if p]
+    hisam_start = time.time()
+    hisam_config = fetch_hisam_sections(request.app.state.client, req.image, valid_points)
+    hisam_ms = int((time.time() - hisam_start) * 1000)
+    hit_iter = iter(hisam_config.get("hits") or [])
+    is_text = [next(hit_iter, None) if p else None for p in label_points]
+    birefnet_start = time.time()
+    birefnet_config = fetch_birefnet_sections(request.app.state.client, req.image, valid_points)
+    birefnet_ms = int((time.time() - birefnet_start) * 1000)
+    type_iter = iter(birefnet_config.get("types") or [])
+    matting_types = [next(type_iter, None) if p else None for p in label_points]
+    # qwen's objects are the sam3 prompts; sam3 rejects an empty prompt list, so skip it (all points get DEFAULT_TAG).
+    prompts = list(dict.fromkeys(qwenvl_config.get("objects") or []))
+    sam3_start = time.time()
+    sam3_config = fetch_sam3_sections(request.app.state.client, req.image, prompts) if prompts else {
+        "width": image.width, "height": image.height, "elapsed_ms": 0, "results": []}
+    sam3_ms = int((time.time() - sam3_start) * 1000)
+    tag_iter = iter(_tag_points(sam3_config.get("results") or [], valid_points, image.width, image.height))
+    tags = [next(tag_iter, None) if p else None for p in label_points]
+    section_index = 0
 
     sampler = Sampler(np.asarray(image), req.sampling, req.inset, req.trim_dark, req.trim_bright)
     sampled = 0
@@ -146,12 +280,19 @@ def main(req: MainRequest, request: Request):
             groups.append({
                 "id": sampled,
                 "delegate_color": sampler.sample(section.path, section.label_pos),
-                "section_list": [raw_section],
+                "section_list": [{**raw_section, "is_text": is_text[section_index],
+                                  "matting_type": matting_types[section_index], "tag": tags[section_index]}],
             })
+            section_index += 1
 
     elapsed_ms = int((time.time() - start) * 1000)
-    logger.info("main %dx%d sampling=%s sections=%d empty=%d depth=%dms total=%dms",
+    logger.info("main %dx%d sampling=%s sections=%d empty=%d objects=%d text=%d foreground=%d masks=%d untagged=%d "
+                "depth=%dms qwenvl=%dms hisam=%dms birefnet=%dms sam3=%dms total=%dms",
                 image.width, image.height, req.sampling, sampled,
                 sum(bool(g.get("section_list")) and not g.get("delegate_color") for g in groups),
-                depth_ms, elapsed_ms)
-    return {**depth_config, "group_list": groups}
+                len(qwenvl_config.get("objects") or []), sum(bool(t) for t in is_text),
+                matting_types.count("foreground"), len(sam3_config.get("results") or []),
+                sum(bool(t) and t[0]["tag"] == DEFAULT_TAG for t in tags),
+                depth_ms, qwenvl_ms, hisam_ms, birefnet_ms, sam3_ms, elapsed_ms)
+    return {**depth_config, "group_list": groups, "qwenvl_config": qwenvl_config, "hisam_config": hisam_config,
+            "birefnet_config": birefnet_config, "sam3_config": sam3_config}
