@@ -35,9 +35,13 @@ DEFAULT_PROMPT = """你是一个图像分析助手。请分析这张涂色图，
    - abstract：抽象图案或曼陀罗，没有可命名的具体物体
 7. 如果 type 是 abstract，subject 和 objects 可以为空数组。
 8. 只输出 JSON，不要输出任何解释或 Markdown 代码块标记。
+9. 不管 type 是什么，动物和人物都要加类别前缀，subject 和 objects 里写法一致：
+   - 动物写成 animal-动物名，例如 animal-dog、animal-cat、animal-bird。
+   - 人物写成 person-称呼，例如 person-woman、person-man、person-girl、person-boy、person-baby；看不出是谁时写 person-person。
+   - 其他物体不加前缀，例如 tree、sky、house。
 
 输出格式：
-{"type": "animal", "subject": ["dog"], "objects": ["dog", "grass", "tree", "cloud", "sky"]}
+{"type": "animal", "subject": ["animal-dog"], "objects": ["animal-dog", "person-girl", "grass", "tree", "cloud", "sky"]}
 """
 
 MAX_SIDE = 1280
