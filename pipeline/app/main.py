@@ -13,6 +13,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, UnidentifiedImageError
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from app.svg_raster import rasterize_path
+from app.color import _rgb_to_lab, _delta_e2000
 
 from .recolor import Sampler
 from .svg_raster import rasterize_path
@@ -38,6 +40,8 @@ BIREFNET_TIMEOUT = float(os.environ.get("BIREFNET_TIMEOUT", "40"))
 SAM3_TIMEOUT = float(os.environ.get("SAM3_TIMEOUT", "40"))
 # Tag for label points that fall outside every sam3 mask.
 DEFAULT_TAG = "other"
+# data_map key for sections hisam marks as text.
+TEXT_KEY = "text"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -89,7 +93,86 @@ class MainRequest(BaseModel):
     trim_bright: float = Field(0.2, ge=0, lt=0.5, description="trimmed only: share of brightest pixels to drop")
     depth_input_size: int = Field(518, description="passed to depth-anything-v2 as input_size (518-1036, multiple of 14)")
     qwenvl_max_new_tokens: int = Field(512, ge=32, le=2048, description="passed to qwen3-vl /objects as max_new_tokens")
+    color_merge_delta_e: float = Field(5, ge=0, description="data_map: sections within this CIEDE2000 share a color group")
 
+
+
+def section_area(path: str, width: int, height: int) -> int:
+    raster = rasterize_path(path, width, height)
+    if raster is None:
+        return 0
+    _, _, mask = raster
+    return int(mask.sum())
+
+
+def hex_to_rgb(h: str):
+    h = h.lstrip("#")
+    return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
+
+def _merge_color(section_list: list[dict], threshold: float = 5) -> list[dict]:
+    """Group sections whose delegate_color is within `threshold` CIEDE2000 of a group's representative.
+
+    Largest sections go first, so each group's representative color is its largest section's color;
+    a section joins the closest group under the threshold, else starts a new one.
+    Sections without a color share one group with delegate_color "".
+    """
+    colored = sorted((s for s in section_list if s.get("delegate_color")), key=lambda s: -(s.get("area") or 0))
+    groups = []
+    if colored:
+        lab = _rgb_to_lab([hex_to_rgb(s["delegate_color"]) for s in colored])   # (N, 3)
+        reps = []
+        for section, color in zip(colored, lab):
+            if reps:
+                dist = _delta_e2000(color[None, :], np.stack(reps))
+                nearest = int(dist.argmin())
+                if dist[nearest] < threshold:
+                    groups[nearest]["section_list"].append(section)
+                    continue
+            reps.append(color)
+            groups.append({"delegate_color": section["delegate_color"], "section_list": [section]})
+    uncolored = [s for s in section_list if not s.get("delegate_color")]
+    if uncolored:
+        groups.append({"delegate_color": "", "section_list": uncolored})
+    return groups
+
+def _summarize_sections(section_list: list[dict]) -> tuple[str | None, float | None]:
+    """Area-weighted (matting_type majority, depth median) over sections; None values are skipped."""
+    weighted = [(s, max(s.get("area") or 0, 1)) for s in section_list]
+    foreground = sum(w for s, w in weighted if s.get("matting_type") == "foreground")
+    background = sum(w for s, w in weighted if s.get("matting_type") == "background")
+    matting_type = None if not foreground + background else ("foreground" if foreground >= background else "background")
+
+    depths = sorted((s["depth"], w) for s, w in weighted if s.get("depth") is not None)
+    depth = None
+    half, acc = sum(w for _, w in depths) / 2, 0
+    for d, w in depths:
+        acc += w
+        if acc >= half:
+            depth = d
+            break
+    return matting_type, depth
+
+
+def _group_key(section: dict) -> str:
+    """Text sections group alone; others by top-score tag; untagged ones split by matting_type (None = background)."""
+    if section["is_text"]:
+        return TEXT_KEY
+    tags = section["tag"]
+    if tags and tags[0]["tag"] != DEFAULT_TAG:
+        return tags[0]["tag"]
+    return f"{DEFAULT_TAG}_foreground" if section["matting_type"] == "foreground" else f"{DEFAULT_TAG}_background"
+
+
+def _entry_rank(key: str, matting_type: str | None, depth: float | None) -> tuple[int, float]:
+    """Output order: foreground, then text, then background (and unknown) near to far.
+
+    depth is 0-1 with 1 = nearest; background without depth goes last.
+    """
+    if key == TEXT_KEY:
+        return 1, 0.0
+    if matting_type == "foreground":
+        return 0, 0.0
+    return 2, -depth if depth is not None else float("inf")
 
 def _decode_image(data: str) -> Image.Image:
     if data.startswith("data:"):
@@ -259,15 +342,15 @@ def main(req: MainRequest, request: Request):
     section_index = 0
 
     sampler = Sampler(np.asarray(image), req.sampling, req.inset, req.trim_dark, req.trim_bright)
-    sampled = 0
     raw_groups = depth_config["group_list"]
     # Output always starts with exactly one empty head group: reuse the input's if it has one.
     head_given = not config.group_list[0].section_list
     groups = [raw_groups[0] if head_given else {
-        "id": sampled,
+        "id": 0,
         "delegate_color": '',
         "section_list": [],
     }]
+    group_tag_map: dict[str, list[dict]] = {}
     for index, (group, raw_group) in enumerate(zip(config.group_list, raw_groups)):
         if index == 0 and head_given:
             continue
@@ -276,23 +359,38 @@ def main(req: MainRequest, request: Request):
             groups.append(raw_group)
             continue
         for section, raw_section in zip(group.section_list, raw_group.get("section_list") or []):
-            sampled += 1
-            groups.append({
-                "id": sampled,
+            section_data = {
+                **raw_section,
+                "is_text": is_text[section_index],
+                "matting_type": matting_types[section_index],
+                "tag": tags[section_index],
+                "area": section_area(section.path, image.width, image.height),
                 "delegate_color": sampler.sample(section.path, section.label_pos),
-                "section_list": [{**raw_section, "is_text": is_text[section_index],
-                                  "matting_type": matting_types[section_index], "tag": tags[section_index]}],
-            })
+            }
+            group_tag_map.setdefault(_group_key(section_data), []).append(section_data)
             section_index += 1
+
+    ranked = sorted(((_entry_rank(key, *_summarize_sections(section_list)), section_list)
+                     for key, section_list in group_tag_map.items()), key=lambda item: item[0])
+    merged = [g for _, section_list in ranked for g in _merge_color(section_list, req.color_merge_delta_e)]
+    groups.extend({"id": group_id, **g} for group_id, g in enumerate(merged, 1))
 
     elapsed_ms = int((time.time() - start) * 1000)
     logger.info("main %dx%d sampling=%s sections=%d empty=%d objects=%d text=%d foreground=%d masks=%d untagged=%d "
                 "depth=%dms qwenvl=%dms hisam=%dms birefnet=%dms sam3=%dms total=%dms",
-                image.width, image.height, req.sampling, sampled,
+                image.width, image.height, req.sampling, section_index,
                 sum(bool(g.get("section_list")) and not g.get("delegate_color") for g in groups),
                 len(qwenvl_config.get("objects") or []), sum(bool(t) for t in is_text),
                 matting_types.count("foreground"), len(sam3_config.get("results") or []),
                 sum(bool(t) and t[0]["tag"] == DEFAULT_TAG for t in tags),
                 depth_ms, qwenvl_ms, hisam_ms, birefnet_ms, sam3_ms, elapsed_ms)
-    return {**depth_config, "group_list": groups, "qwenvl_config": qwenvl_config, "hisam_config": hisam_config,
-            "birefnet_config": birefnet_config, "sam3_config": sam3_config}
+    return {
+        **depth_config,
+        "group_list": groups,
+        "qwenvl_config": qwenvl_config,
+        "hisam_config": hisam_config,
+        "birefnet_config": birefnet_config,
+        "sam3_config": sam3_config,
+        "birefnet_config": birefnet_config,
+        "sam3_config": sam3_config
+    }
