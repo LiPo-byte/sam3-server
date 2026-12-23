@@ -7,6 +7,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
+import cv2
 import httpx
 import numpy as np
 from fastapi import FastAPI, HTTPException, Request
@@ -42,6 +43,8 @@ SAM3_TIMEOUT = float(os.environ.get("SAM3_TIMEOUT", "40"))
 DEFAULT_TAG = "other"
 # data_map key for sections hisam marks as text.
 TEXT_KEY = "text"
+# Category prefixes qwen3-vl puts on object names (animal-dog, person-woman); sam3 prompts must not carry them.
+CATEGORY_PREFIXES = ("animal-", "person-")
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -94,6 +97,12 @@ class MainRequest(BaseModel):
     depth_input_size: int = Field(518, description="passed to depth-anything-v2 as input_size (518-1036, multiple of 14)")
     qwenvl_max_new_tokens: int = Field(512, ge=32, le=2048, description="passed to qwen3-vl /objects as max_new_tokens")
     color_merge_delta_e: float = Field(5, ge=0, description="data_map: sections within this CIEDE2000 share a color group")
+    dark_l_max: float = Field(20, ge=0, le=100, description="colors with Lab L below this count as dark")
+    dark_delta_e: float = Field(15, ge=0, description="color merge threshold between two dark colors")
+    other_merge_distance: int = Field(
+        30, ge=0, le=500, description="other_* sections join the same-tier instance within this many pixels")
+    other_merge_max_area: float = Field(
+        0.05, ge=0, le=1, description="only other_* sections smaller than this share of the image area are joined")
 
 
 
@@ -109,11 +118,14 @@ def hex_to_rgb(h: str):
     h = h.lstrip("#")
     return [int(h[i:i + 2], 16) for i in (0, 2, 4)]
 
-def _merge_color(section_list: list[dict], threshold: float = 5) -> list[dict]:
+def _merge_color(section_list: list[dict], threshold: float = 10, dark_l: float = 20,
+                 dark_threshold: float = 15) -> list[dict]:
     """Group sections whose delegate_color is within `threshold` CIEDE2000 of a group's representative.
 
     Largest sections go first, so each group's representative color is its largest section's color;
-    a section joins the closest group under the threshold, else starts a new one.
+    a section joins the closest group under its threshold, else starts a new one.
+    When both colors have Lab L below `dark_l`, max(threshold, dark_threshold) applies instead: the eye
+    barely tells very dark colors apart while CIEDE2000 still scores them as distinct.
     Sections without a color share one group with delegate_color "".
     """
     colored = sorted((s for s in section_list if s.get("delegate_color")), key=lambda s: -(s.get("area") or 0))
@@ -123,10 +135,12 @@ def _merge_color(section_list: list[dict], threshold: float = 5) -> list[dict]:
         reps = []
         for section, color in zip(colored, lab):
             if reps:
-                dist = _delta_e2000(color[None, :], np.stack(reps))
-                nearest = int(dist.argmin())
-                if dist[nearest] < threshold:
-                    groups[nearest]["section_list"].append(section)
+                rep_lab = np.stack(reps)
+                dist = _delta_e2000(color[None, :], rep_lab)
+                both_dark = (color[0] < dark_l) & (rep_lab[:, 0] < dark_l)
+                within = dist < np.where(both_dark, max(threshold, dark_threshold), threshold)
+                if within.any():
+                    groups[int(np.where(within, dist, np.inf).argmin())]["section_list"].append(section)
                     continue
             reps.append(color)
             groups.append({"delegate_color": section["delegate_color"], "section_list": [section]})
@@ -134,6 +148,47 @@ def _merge_color(section_list: list[dict], threshold: float = 5) -> list[dict]:
     if uncolored:
         groups.append({"delegate_color": "", "section_list": uncolored})
     return groups
+
+
+def _attach_to_neighbors(instances: dict[str, tuple[int, list[dict]]], others: list[tuple[int, dict]],
+                         width: int, height: int, distance: int, max_area: float) -> list[tuple[int, dict]]:
+    """Append each other section to the same-tier instance with the most pixels within `distance` px of it.
+
+    instances: {key: (tier, section_list)}, section_list is extended in place; others: [(tier, section)].
+    Sections larger than max_area pixels, unrasterizable, or with no neighbor are returned as leftovers.
+    Instance pixels are taken before any section is attached, so fragments don't chain through each other.
+    """
+    keys = list(instances)
+    label = np.zeros((height, width), np.int32)
+    for i, key in enumerate(keys, 1):
+        for section in instances[key][1]:
+            raster = rasterize_path(section.get("path") or "", width, height)
+            if raster is not None:
+                x0, y0, mask = raster
+                label[y0:y0 + mask.shape[0], x0:x0 + mask.shape[1]][mask.astype(bool)] = i
+    tier_of = np.array([-1] + [instances[key][0] for key in keys])
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * distance + 1, 2 * distance + 1))
+
+    leftover = []
+    for tier, section in others:
+        raster = rasterize_path(section.get("path") or "", width, height) \
+            if keys and (section.get("area") or 0) <= max_area else None
+        if raster is None:
+            leftover.append((tier, section))
+            continue
+        x0, y0, mask = raster
+        bx0, by0 = max(0, x0 - distance), max(0, y0 - distance)
+        bx1, by1 = min(width, x0 + mask.shape[1] + distance), min(height, y0 + mask.shape[0] + distance)
+        local = np.zeros((by1 - by0, bx1 - bx0), np.uint8)
+        local[y0 - by0:y0 - by0 + mask.shape[0], x0 - bx0:x0 - bx0 + mask.shape[1]] = mask
+        near = cv2.dilate(local, kernel).astype(bool)
+        counts = np.bincount(label[by0:by1, bx0:bx1][near], minlength=len(keys) + 1)
+        counts[tier_of != tier] = 0
+        if counts.any():
+            instances[keys[int(counts.argmax()) - 1]][1].append(section)
+        else:
+            leftover.append((tier, section))
+    return leftover
 
 def _summarize_sections(section_list: list[dict]) -> tuple[str | None, float | None]:
     """Area-weighted (matting_type majority, depth median) over sections; None values are skipped."""
@@ -164,15 +219,20 @@ def _group_key(section: dict) -> str:
 
 
 def _entry_rank(key: str, matting_type: str | None, depth: float | None) -> tuple[int, float]:
-    """Output order: foreground, then text, then background (and unknown) near to far.
+    """Output order: foreground near to far, then text, then background (and unknown) near to far.
 
-    depth is 0-1 with 1 = nearest; background without depth goes last.
+    depth is 0-1 with 1 = nearest; entries without depth go last within their tier.
     """
     if key == TEXT_KEY:
         return 1, 0.0
     if matting_type == "foreground":
-        return 0, 0.0
-    return 2, -depth if depth is not None else float("inf")
+        return 0, _near_first(depth)
+    return 2, _near_first(depth)
+
+
+def _near_first(depth: float | None) -> float:
+    """Sort key: nearer (larger depth) first, missing depth last."""
+    return -depth if depth is not None else float("inf")
 
 def _decode_image(data: str) -> Image.Image:
     if data.startswith("data:"):
@@ -247,6 +307,13 @@ def fetch_birefnet_sections(client: httpx.Client, image: str, points: list[tuple
     return resp.json()
 
 
+def _strip_category(name: str) -> str:
+    for prefix in CATEGORY_PREFIXES:
+        if name.startswith(prefix) and len(name) > len(prefix):
+            return name[len(prefix):]
+    return name
+
+
 def fetch_sam3_sections(client: httpx.Client, image: str, prompts: list[str]) -> dict:
     """Call sam3 /segment with default params; returns {width, height, elapsed_ms, results: [{prompt, score, box, path}]}."""
     try:
@@ -263,8 +330,8 @@ def fetch_sam3_sections(client: httpx.Client, image: str, prompts: list[str]) ->
 def _tag_points(results: list[dict], points: list[tuple[float, float]], width: int,
                 height: int) -> list[list[dict]]:
     """Give each result a `tag` (prompt, numbered as prompt_1, prompt_2... when a prompt has several masks)
-    and return, per point, [{tag, score}] of every mask containing it sorted by score desc,
-    [{DEFAULT_TAG, None}] when none does."""
+    and return, per point, [{tag, prompt, score}] of every mask containing it sorted by score desc,
+    [{DEFAULT_TAG, DEFAULT_TAG, None}] when none does."""
     counts: dict[str, int] = {}
     for r in results:
         counts[r["prompt"]] = counts.get(r["prompt"], 0) + 1
@@ -276,15 +343,16 @@ def _tag_points(results: list[dict], points: list[tuple[float, float]], width: i
         r["tag"] = f"{prompt}_{seen[prompt]}" if counts[prompt] > 1 else prompt
         raster = rasterize_path(r.get("path") or "", width, height)
         if raster is not None and raster[2].any():
-            masks.append((r.get("score"), r["tag"], raster))
+            masks.append((r.get("score"), r["tag"], prompt, raster))
     masks.sort(key=lambda m: -(m[0] or 0))
 
     tags = []
     for x, y in points:
         px, py = int(np.floor(x)), int(np.floor(y))
-        hits = [{"tag": mask_tag, "score": score} for score, mask_tag, (x0, y0, mask) in masks
+        hits = [{"tag": mask_tag, "prompt": prompt, "score": score}
+                for score, mask_tag, prompt, (x0, y0, mask) in masks
                 if 0 <= py - y0 < mask.shape[0] and 0 <= px - x0 < mask.shape[1] and mask[py - y0, px - x0]]
-        tags.append(hits or [{"tag": DEFAULT_TAG, "score": None}])
+        tags.append(hits or [{"tag": DEFAULT_TAG, "prompt": DEFAULT_TAG, "score": None}])
     return tags
 
 
@@ -332,11 +400,17 @@ def main(req: MainRequest, request: Request):
     type_iter = iter(birefnet_config.get("types") or [])
     matting_types = [next(type_iter, None) if p else None for p in label_points]
     # qwen's objects are the sam3 prompts; sam3 rejects an empty prompt list, so skip it (all points get DEFAULT_TAG).
-    prompts = list(dict.fromkeys(qwenvl_config.get("objects") or []))
+    # sam3 gets the bare name (dog) and its results are renamed back to qwen's (animal-dog), so tags keep the prefix.
+    object_names: dict[str, str] = {}
+    for name in qwenvl_config.get("objects") or []:
+        object_names.setdefault(_strip_category(name), name)
+    prompts = list(object_names)
     sam3_start = time.time()
     sam3_config = fetch_sam3_sections(request.app.state.client, req.image, prompts) if prompts else {
         "width": image.width, "height": image.height, "elapsed_ms": 0, "results": []}
     sam3_ms = int((time.time() - sam3_start) * 1000)
+    for result in sam3_config.get("results") or []:
+        result["prompt"] = object_names.get(result["prompt"], result["prompt"])
     tag_iter = iter(_tag_points(sam3_config.get("results") or [], valid_points, image.width, image.height))
     tags = [next(tag_iter, None) if p else None for p in label_points]
     section_index = 0
@@ -370,9 +444,47 @@ def main(req: MainRequest, request: Request):
             group_tag_map.setdefault(_group_key(section_data), []).append(section_data)
             section_index += 1
 
-    ranked = sorted(((_entry_rank(key, *_summarize_sections(section_list)), section_list)
-                     for key, section_list in group_tag_map.items()), key=lambda item: item[0])
-    merged = [g for _, section_list in ranked for g in _merge_color(section_list, req.color_merge_delta_e)]
+    # Instances of one prompt (flower_1, flower_2...) merge into one entry keyed by the prompt, foreground and
+    # background separately; foreground animal-/person- instances (two dogs), text and other_* stay as they are.
+    merged_tag_map: dict[str, list[dict]] = {}
+    for key, section_list in group_tag_map.items():
+        top = section_list[0]["tag"]
+        if key != TEXT_KEY and top and top[0]["tag"] == key:
+            prompt = top[0]["prompt"]
+            if _summarize_sections(section_list)[0] != "foreground":
+                key = prompt
+            elif not prompt.startswith(CATEGORY_PREFIXES):
+                key = f"{prompt}_foreground"
+        merged_tag_map.setdefault(key, []).extend(section_list)
+
+    # Small other_* sections join the nearest same-tier instance (foreground to foreground, background to
+    # background); color merging below then puts them in a matching color group or a new one.
+    other_tiers = {f"{DEFAULT_TAG}_foreground": 0, f"{DEFAULT_TAG}_background": 2}
+    instances = {key: (_entry_rank(key, *_summarize_sections(section_list))[0], section_list)
+                 for key, section_list in merged_tag_map.items() if key != TEXT_KEY and key not in other_tiers}
+    others = [(tier, s) for key, tier in other_tiers.items() for s in merged_tag_map.pop(key, [])]
+    for tier, section in _attach_to_neighbors(instances, others, image.width, image.height,
+                                              req.other_merge_distance,
+                                              req.other_merge_max_area * image.width * image.height):
+        key = next(k for k, t in other_tiers.items() if t == tier)
+        merged_tag_map.setdefault(key, []).append(section)
+    color_groups = {key: _merge_color(section_list, req.color_merge_delta_e, req.dark_l_max, req.dark_delta_e)
+                    for key, section_list in merged_tag_map.items()}
+
+    # other_* mixes fragments from everywhere, so each of its color groups is ranked on its own depth
+    # instead of as one block.
+    entries = []
+    for key, entry_groups in color_groups.items():
+        units = [[g] for g in entry_groups] if key.startswith(f"{DEFAULT_TAG}_") else [entry_groups]
+        for unit in units:
+            entries.append((_entry_rank(key, *_summarize_sections([s for g in unit for s in g["section_list"]])), unit))
+    ranked = sorted(entries, key=lambda item: item[0])
+    merged = []
+    for (tier, _), entry_groups in ranked:
+        # Color groups inside a background entry also go near to far.
+        if tier == 2:
+            entry_groups = sorted(entry_groups, key=lambda g: _near_first(_summarize_sections(g["section_list"])[1]))
+        merged.extend(entry_groups)
     groups.extend({"id": group_id, **g} for group_id, g in enumerate(merged, 1))
 
     elapsed_ms = int((time.time() - start) * 1000)
