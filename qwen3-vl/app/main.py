@@ -33,6 +33,7 @@ DEFAULT_PROMPT = """你是一个图像分析助手。请分析这张涂色图，
    - landscape：风景，没有明显的单一主体
    - object：主体是物品，如食物、交通工具、建筑
    - abstract：抽象图案或曼陀罗，没有可命名的具体物体
+   - text：文字，主体是文字或者艺术字体。
 7. 如果 type 是 abstract，subject 和 objects 可以为空数组。
 8. 只输出 JSON，不要输出任何解释或 Markdown 代码块标记。
 9. 不管 type 是什么，动物和人物都要加类别前缀，subject 和 objects 里写法一致：
@@ -45,7 +46,7 @@ DEFAULT_PROMPT = """你是一个图像分析助手。请分析这张涂色图，
 """
 
 MAX_SIDE = 1280
-ALLOWED_TYPES = {"animal", "person", "landscape", "object", "abstract"}
+ALLOWED_TYPES = {"animal", "person", "landscape", "object", "abstract", "text"}
 
 
 @asynccontextmanager
