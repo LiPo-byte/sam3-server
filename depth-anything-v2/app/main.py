@@ -2,6 +2,7 @@ import base64
 import binascii
 import io
 import os
+import time
 from contextlib import asynccontextmanager
 
 import cv2
@@ -64,6 +65,14 @@ def encode_depth_png(depth: np.ndarray) -> bytes:
     return buffer.getvalue()
 
 
+def encode_depth_map_png(depth: np.ndarray) -> str:
+    """8-bit grayscale PNG, 0-255, 255 = nearest; same 0-1 normalization as /depth_sections."""
+    gray = np.rint(normalize_depth(depth) * 255).astype(np.uint8)
+    buffer = io.BytesIO()
+    Image.fromarray(gray, mode="L").save(buffer, format="PNG")
+    return base64.b64encode(buffer.getvalue()).decode()
+
+
 @app.get("/health")
 def health(request: Request):
     return {"status": "ok", "device": request.app.state.model.device}
@@ -78,6 +87,28 @@ def estimate_depth(body: DepthRequest, request: Request):
     image = decode_image(body.image)
     depth = request.app.state.model.predict(image, body.input_size)
     return Response(content=encode_depth_png(depth), media_type="image/png")
+
+
+class DepthMapResponse(BaseModel):
+    width: int
+    height: int
+    elapsed_ms: int
+    depth: str = Field(..., description="base64 grayscale PNG, 0-255, 255 = nearest")
+
+
+@app.post("/depth_map", response_model=DepthMapResponse)
+def depth_map(body: DepthRequest, request: Request):
+    """Return the normalized depth map as a grayscale PNG; 1 / 255 = nearest, relative within this image."""
+    image = decode_image(body.image)
+    start = time.time()
+    depth = request.app.state.model.predict(image, body.input_size)
+    elapsed_ms = int((time.time() - start) * 1000)
+    return DepthMapResponse(
+        width=image.width,
+        height=image.height,
+        elapsed_ms=elapsed_ms,
+        depth=encode_depth_map_png(depth),
+    )
 
 
 class Section(BaseModel):
