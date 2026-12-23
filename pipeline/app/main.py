@@ -18,6 +18,7 @@ from app.svg_raster import rasterize_path
 from app.color import _rgb_to_lab, _delta_e2000
 
 from .recolor import Sampler
+from .svg_path import mask_to_svg_path
 from .svg_raster import rasterize_path
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -45,6 +46,12 @@ DEFAULT_TAG = "other"
 TEXT_KEY = "text"
 # Category prefixes qwen3-vl puts on object names (animal-dog, person-woman); sam3 prompts must not carry them.
 CATEGORY_PREFIXES = ("animal-", "person-")
+# sam3 does not find text; hisam stroke components become text instances instead.
+TEXT_PROMPT = "text"
+TEXT_MIN_AREA = 4
+# Sections that miss every instance become their own other_* instances.
+OTHER_PROMPT = "other"
+SECTION_HIT_RATIO = 0.5
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -103,6 +110,25 @@ class MainRequest(BaseModel):
         30, ge=0, le=500, description="other_* sections join the same-tier instance within this many pixels")
     other_merge_max_area: float = Field(
         0.05, ge=0, le=1, description="only other_* sections smaller than this share of the image area are joined")
+    matting_overlap: float = Field(
+        0.5, ge=0, le=1, description="instance is foreground when this share of its pixels fall in the birefnet mask")
+    other_depth_delta: float = Field(
+        0.05, ge=0, le=1, description="maestro: each depth cluster of other_* sections spans at most this depth")
+    merge_same_prompt: bool = Field(
+        True, description="maestro: merge SAM3 instances of one prompt into one entry; false keeps each instance apart")
+    prompt_depth_delta: float = Field(
+        0.1, ge=0, le=1, description="maestro: with merge_same_prompt, background instances of one prompt merge only "
+                                     "within depth clusters spanning at most this depth")
+    background_delta_e: float = Field(
+        8, ge=0, description="maestro: color merge threshold (CIEDE2000) for background entries")
+    background_band_delta: float = Field(
+        0.1, ge=0, le=1, description="maestro: background entries within this depth of a band's nearest entry "
+                                     "share colors across entries")
+    maestro_dark_delta_e: float = Field(
+        7, ge=0, description="maestro: color merge threshold between two dark colors (dark_delta_e is /main's)")
+    text_attach_distance: int = Field(
+        20, ge=0, le=200, description="maestro: unmatched sections with more than half their area within this many "
+                                      "px of the text strokes (outlines, shadows) join the text; 0 disables")
 
 
 
@@ -243,6 +269,34 @@ def _decode_image(data: str) -> Image.Image:
         raise HTTPException(status_code=400, detail=f"invalid image: {e}")
 
 
+def _decode_mask(data: str, width: int, height: int) -> np.ndarray:
+    if data.startswith("data:"):
+        data = data.split(",", 1)[-1]
+    try:
+        mask = Image.open(io.BytesIO(base64.b64decode(data))).convert("L")
+    except (binascii.Error, UnidentifiedImageError, ValueError) as e:
+        raise HTTPException(status_code=502, detail=f"birefnet matting_mask returned an invalid mask: {e}") from e
+    if mask.size != (width, height):
+        raise HTTPException(
+            status_code=502,
+            detail=f"birefnet mask is {mask.width}x{mask.height} but image is {width}x{height}")
+    return np.asarray(mask)
+
+
+def _decode_depth(data: str, width: int, height: int) -> np.ndarray:
+    if data.startswith("data:"):
+        data = data.split(",", 1)[-1]
+    try:
+        depth = Image.open(io.BytesIO(base64.b64decode(data))).convert("L")
+    except (binascii.Error, UnidentifiedImageError, ValueError) as e:
+        raise HTTPException(status_code=502, detail=f"depth_map returned an invalid depth image: {e}") from e
+    if depth.size != (width, height):
+        raise HTTPException(
+            status_code=502,
+            detail=f"depth map is {depth.width}x{depth.height} but image is {width}x{height}")
+    return np.asarray(depth, dtype=np.float32) / 255.0
+
+
 def fetch_depth_sections(client: httpx.Client, image: str, config: dict, input_size: int) -> dict:
     """Call depth-anything-v2 /depth_sections; returns the config with `depth` on every section."""
     try:
@@ -254,6 +308,20 @@ def fetch_depth_sections(client: httpx.Client, image: str, config: dict, input_s
         raise HTTPException(status_code=502, detail=f"depth_sections unreachable: {e}") from e
     if not resp.is_success:
         raise HTTPException(status_code=502, detail=f"depth_sections {resp.status_code}: {resp.text[:1000]}")
+    return resp.json()
+
+
+def fetch_depth_map(client: httpx.Client, image: str, input_size: int) -> dict:
+    """Call depth-anything-v2 /depth_map; returns {width, height, elapsed_ms, depth} with a grayscale PNG."""
+    try:
+        resp = client.post(f"{DEPTH_URL}/depth_map",
+                           json={"image": image, "input_size": input_size}, timeout=DEPTH_TIMEOUT)
+    except httpx.TimeoutException as e:
+        raise HTTPException(status_code=504, detail="depth_map timed out") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"depth_map unreachable: {e}") from e
+    if not resp.is_success:
+        raise HTTPException(status_code=502, detail=f"depth_map {resp.status_code}: {resp.text[:1000]}")
     return resp.json()
 
 
@@ -307,6 +375,19 @@ def fetch_birefnet_sections(client: httpx.Client, image: str, points: list[tuple
     return resp.json()
 
 
+def fetch_birefnet_mask(client: httpx.Client, image: str) -> dict:
+    """Call birefnet /matting_mask; returns {width, height, elapsed_ms, mask} with mask as a grayscale PNG."""
+    try:
+        resp = client.post(f"{BIREFNET_URL}/matting_mask", json={"image": image}, timeout=BIREFNET_TIMEOUT)
+    except httpx.TimeoutException as e:
+        raise HTTPException(status_code=504, detail="birefnet matting_mask timed out") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"birefnet matting_mask unreachable: {e}") from e
+    if not resp.is_success:
+        raise HTTPException(status_code=502, detail=f"birefnet matting_mask {resp.status_code}: {resp.text[:1000]}")
+    return resp.json()
+
+
 def _strip_category(name: str) -> str:
     for prefix in CATEGORY_PREFIXES:
         if name.startswith(prefix) and len(name) > len(prefix):
@@ -325,6 +406,59 @@ def fetch_sam3_sections(client: httpx.Client, image: str, prompts: list[str]) ->
     if not resp.is_success:
         raise HTTPException(status_code=502, detail=f"sam3 segment {resp.status_code}: {resp.text[:1000]}")
     return resp.json()
+
+
+def fetch_semantic_order(client: httpx.Client, image: str, sections: list[dict]) -> dict:
+    """Call sam3 /segment_semantic_order with default params; returns {width, height, elapsed_ms, results}."""
+    body = {"image": image, "group_list": [{"id": 0, "section_list": []}, {"id": 1, "section_list": sections}]}
+    try:
+        resp = client.post(f"{SAM3_URL}/segment_semantic_order", json=body, timeout=SAM3_TIMEOUT)
+    except httpx.TimeoutException as e:
+        raise HTTPException(status_code=504, detail="sam3 segment_semantic_order timed out") from e
+    except httpx.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"sam3 segment_semantic_order unreachable: {e}") from e
+    if not resp.is_success:
+        raise HTTPException(status_code=502,
+                            detail=f"sam3 segment_semantic_order {resp.status_code}: {resp.text[:1000]}")
+    return resp.json()
+
+
+def _semantic_person_groups(client: httpx.Client, image: str,
+                            sections_by_key: dict[str, list[dict]]) -> dict[str, list[dict]]:
+    """Inner color groups of each person entry in sam3 semantic order (face, glasses/earrings, hair, headwear,
+    body top to bottom, rest). All persons go in one call; a returned group holding several persons is split
+    into one same-color group per person, keeping the returned order. A group's color is its largest section's."""
+    flat = [(key, section) for key, sections in sections_by_key.items() for section in sections]
+    payload = [{"path": section.get("path") or "", "label_pos": section.get("label_pos") or "", "maestro_index": i}
+               for i, (_, section) in enumerate(flat)]
+    results = fetch_semantic_order(client, image, payload).get("results") or []
+
+    def color_group(sections: list[dict]) -> dict:
+        colored = [s for s in sections if s.get("delegate_color")]
+        color = max(colored, key=lambda s: s.get("area") or 0)["delegate_color"] if colored else ""
+        return {"delegate_color": color, "section_list": sections}
+
+    out: dict[str, list[dict]] = {key: [] for key in sections_by_key}
+    seen: set[int] = set()
+    for group in results:
+        split: dict[str, list[dict]] = {}
+        for item in group.get("section_list") or []:
+            index = item.get("maestro_index")
+            if not isinstance(index, int) or not 0 <= index < len(flat) or index in seen:
+                continue
+            seen.add(index)
+            key, section = flat[index]
+            split.setdefault(key, []).append(section)
+        for key, sections in split.items():
+            out[key].append(color_group(sections))
+    # Sections missing from the response go last, one group per person.
+    missing: dict[str, list[dict]] = {}
+    for index, (key, section) in enumerate(flat):
+        if index not in seen:
+            missing.setdefault(key, []).append(section)
+    for key, sections in missing.items():
+        out[key].append(color_group(sections))
+    return out
 
 
 def _tag_points(results: list[dict], points: list[tuple[float, float]], width: int,
@@ -354,6 +488,258 @@ def _tag_points(results: list[dict], points: list[tuple[float, float]], width: i
                 if 0 <= py - y0 < mask.shape[0] and 0 <= px - x0 < mask.shape[1] and mask[py - y0, px - x0]]
         tags.append(hits or [{"tag": DEFAULT_TAG, "prompt": DEFAULT_TAG, "score": None}])
     return tags
+
+
+def _text_instances(path: str, width: int, height: int) -> list[dict]:
+    """Split the hisam stroke path into one instance per disconnected component, top-to-bottom then left-to-right."""
+    raster = rasterize_path(path or "", width, height)
+    if raster is None:
+        return []
+    x0, y0, crop = raster
+    mask = np.zeros((height, width), np.uint8)
+    mask[y0:y0 + crop.shape[0], x0:x0 + crop.shape[1]] = crop
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    found = []
+    for i in range(1, count):
+        if int(stats[i, cv2.CC_STAT_AREA]) < TEXT_MIN_AREA:
+            continue
+        inst_path = mask_to_svg_path((labels == i).astype(np.uint8), simplify=1.0, min_area=TEXT_MIN_AREA)
+        if not inst_path:
+            continue
+        left = int(stats[i, cv2.CC_STAT_LEFT])
+        top = int(stats[i, cv2.CC_STAT_TOP])
+        found.append({
+            "prompt": TEXT_PROMPT,
+            "score": None,
+            "box": [left, top, left + int(stats[i, cv2.CC_STAT_WIDTH]), top + int(stats[i, cv2.CC_STAT_HEIGHT])],
+            "path": inst_path,
+            "top": top,
+            "left": left,
+        })
+    found.sort(key=lambda item: (item.pop("top"), item.pop("left")))
+    for index, item in enumerate(found, 1):
+        item["tag"] = f"{TEXT_PROMPT}_{index}"
+    return found
+
+
+def _instance_matting(path: str, fg_mask: np.ndarray, threshold: float) -> tuple[str | None, float | None]:
+    """Foreground when at least `threshold` of the instance pixels have mask value >= 128."""
+    raster = rasterize_path(path or "", fg_mask.shape[1], fg_mask.shape[0])
+    if raster is None:
+        return None, None
+    x0, y0, crop = raster
+    area = int(crop.sum())
+    if area == 0:
+        return None, None
+    region = fg_mask[y0:y0 + crop.shape[0], x0:x0 + crop.shape[1]]
+    overlap = float(((region >= 128) & (crop > 0)).sum()) / area
+    return ("foreground" if overlap >= threshold else "background"), round(overlap, 4)
+
+
+def _point_in(raster, px: int, py: int) -> bool:
+    if raster is None:
+        return False
+    x0, y0, mask = raster
+    return 0 <= py - y0 < mask.shape[0] and 0 <= px - x0 < mask.shape[1] and bool(mask[py - y0, px - x0])
+
+
+def _overlap_ratio(section_raster, instance_raster) -> float:
+    """Share of the section mask that falls inside the instance mask."""
+    if section_raster is None or instance_raster is None:
+        return 0.0
+    sx0, sy0, smask = section_raster
+    ix0, iy0, imask = instance_raster
+    area = int(smask.sum())
+    if area == 0:
+        return 0.0
+    x0, y0 = max(sx0, ix0), max(sy0, iy0)
+    x1 = min(sx0 + smask.shape[1], ix0 + imask.shape[1])
+    y1 = min(sy0 + smask.shape[0], iy0 + imask.shape[0])
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    section_part = smask[y0 - sy0:y1 - sy0, x0 - sx0:x1 - sx0].astype(bool)
+    instance_part = imask[y0 - iy0:y1 - iy0, x0 - ix0:x1 - ix0].astype(bool)
+    return float((section_part & instance_part).sum()) / area
+
+
+def _config_sections(config: dict) -> list[dict]:
+    return [section for group in config.get("group_list") or [] for section in group.get("section_list") or []]
+
+
+def _attach_to_text(texts: list[tuple[dict, tuple]], sections: list[dict], width: int, height: int,
+                    distance: int) -> list[dict]:
+    """Sections with more than half their area within `distance` px of the text strokes (outlines, shadows)
+    join the text instance whose halo covers most of them; returns the rest."""
+    if not texts or distance <= 0:
+        return sections
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * distance + 1, 2 * distance + 1))
+    union = np.zeros((height, width), np.uint8)
+    halos = []
+    for instance, (x0, y0, mask) in texts:
+        bx0, by0 = max(0, x0 - distance), max(0, y0 - distance)
+        bx1, by1 = min(width, x0 + mask.shape[1] + distance), min(height, y0 + mask.shape[0] + distance)
+        local = np.zeros((by1 - by0, bx1 - bx0), np.uint8)
+        local[y0 - by0:y0 - by0 + mask.shape[0], x0 - bx0:x0 - bx0 + mask.shape[1]] = mask
+        halo = cv2.dilate(local, kernel)
+        union[by0:by1, bx0:bx1] |= halo
+        halos.append((instance, (bx0, by0, halo)))
+    rest = []
+    for section in sections:
+        raster = rasterize_path(section.get("path") or "", width, height)
+        if _overlap_ratio(raster, (0, 0, union)) <= SECTION_HIT_RATIO:
+            rest.append(section)
+            continue
+        max(halos, key=lambda halo: _overlap_ratio(raster, halo[1]))[0]["section_list"].append(section)
+    return rest
+
+
+def _assign_sections(instances: list[dict], sections: list[dict], width: int, height: int,
+                     text_distance: int = 0) -> list[dict]:
+    """Assign each section to one instance; leftovers become other_1, other_2, ...
+
+    A section hits an instance when its label_pos falls inside that instance's mask, or when more than
+    half its area falls inside it. Text hits win over SAM3 hits; among SAM3 hits the highest score wins,
+    then the larger overlap. Leftovers near the text strokes join the text first (_attach_to_text).
+    """
+    rasters = [rasterize_path(instance.get("path") or "", width, height) for instance in instances]
+    for instance in instances:
+        instance["section_list"] = []
+    leftovers = []
+    for section in sections:
+        point = _label_point(section.get("label_pos") or "")
+        px, py = (int(np.floor(point[0])), int(np.floor(point[1]))) if point else (-1, -1)
+        section_raster = rasterize_path(section.get("path") or "", width, height)
+        hits = []
+        for instance, raster in zip(instances, rasters):
+            overlap = _overlap_ratio(section_raster, raster)
+            if overlap > SECTION_HIT_RATIO or (point and _point_in(raster, px, py)):
+                hits.append((instance, overlap))
+        if not hits:
+            leftovers.append(section)
+            continue
+        text_hits = [hit for hit in hits if hit[0].get("prompt") == TEXT_PROMPT]
+        if text_hits:
+            chosen = max(text_hits, key=lambda hit: hit[1])[0]
+        else:
+            chosen = max(hits, key=lambda hit: (hit[0].get("score") or 0, hit[1]))[0]
+        chosen["section_list"].append(section)
+    texts = [(instance, raster) for instance, raster in zip(instances, rasters)
+             if instance.get("prompt") == TEXT_PROMPT and raster is not None]
+    leftovers = _attach_to_text(texts, leftovers, width, height, text_distance)
+
+    others = []
+    for index, section in enumerate(leftovers, 1):
+        path = section.get("path") or ""
+        raster = rasterize_path(path, width, height)
+        box = None
+        if raster is not None:
+            x0, y0, crop = raster
+            box = [x0, y0, x0 + crop.shape[1], y0 + crop.shape[0]]
+        others.append({
+            "tag": f"{OTHER_PROMPT}_{index}",
+            "prompt": OTHER_PROMPT,
+            "score": None,
+            "box": box,
+            "path": path,
+            "section_list": [section],
+        })
+    instances.extend(others)
+    return others
+
+
+def _instance_depth(path: str, depth: np.ndarray, inset: int = 2) -> float | None:
+    """Median depth inside the instance path; inset 2px to avoid edge bleed. 1 = nearest."""
+    raster = rasterize_path(path or "", depth.shape[1], depth.shape[0])
+    if raster is None:
+        return None
+    x0, y0, mask = raster
+    inner = mask.astype(bool)
+    if inset > 0:
+        eroded = cv2.erode(mask, np.ones((3, 3), np.uint8), iterations=inset).astype(bool)
+        if eroded.any():
+            inner = eroded
+    if not inner.any():
+        return None
+    return round(float(np.median(depth[y0:y0 + inner.shape[0], x0:x0 + inner.shape[1]][inner])), 4)
+
+
+def _maestro_entry_key(instance: dict, merge_same_prompt: bool = True) -> str:
+    """All text is one entry; other_* split by matting_type (None = background); SAM3 instances are one entry
+    each, or with merge_same_prompt those of one prompt merge (foreground and background apart) except
+    foreground animal-/person- instances."""
+    prompt = instance.get("prompt") or ""
+    if prompt == TEXT_PROMPT:
+        return TEXT_KEY
+    if prompt == OTHER_PROMPT:
+        return f"{DEFAULT_TAG}_foreground" if instance.get("matting_type") == "foreground" else f"{DEFAULT_TAG}_background"
+    if not merge_same_prompt:
+        return instance["tag"]
+    if instance.get("matting_type") != "foreground":
+        return prompt
+    return instance["tag"] if prompt.startswith(CATEGORY_PREFIXES) else f"{prompt}_foreground"
+
+
+def _depth_cluster_keys(members: list[dict], base: str, delta: float) -> dict[int, str]:
+    """Walking near to far, a cluster takes every instance within `delta` of its nearest member; instances
+    without depth share a last cluster. Returns {id(instance): f"{base}_{n}"}."""
+    keys: dict[int, str] = {}
+    cluster, anchor = 0, None
+    for instance in sorted(members, key=lambda i: _near_first(i.get("depth"))):
+        value = instance.get("depth")
+        if cluster == 0 or (value is None) != (anchor is None) or (value is not None and anchor - value > delta):
+            cluster += 1
+            anchor = value
+        keys[id(instance)] = f"{base}_{cluster}"
+    return keys
+
+
+def _merge_background_bands(ranked: list[tuple], band_delta: float, threshold: float, dark_l: float,
+                            dark_threshold: float) -> None:
+    """Merge similar colors across background entries (rank tier 3, already near to far) of one depth band.
+
+    Walking near to far, a band takes every entry within band_delta of its nearest entry. Inside a band a color
+    group joins the closest earlier group under the threshold (dark rule as in _merge_color), so the merged group
+    stays where that color first appears. color_groups lists in `ranked` are edited in place.
+    """
+    reps: list[tuple[np.ndarray, dict]] = []
+    started, anchor = False, None
+    for rank, _, _, _, depth, color_groups in ranked:
+        if rank[0] != 3:
+            continue
+        if not started or (depth is None) != (anchor is None) or (depth is not None and anchor - depth > band_delta):
+            started, anchor, reps = True, depth, []
+        kept = []
+        for group in color_groups:
+            if not group.get("delegate_color"):
+                kept.append(group)
+                continue
+            color = _rgb_to_lab([hex_to_rgb(group["delegate_color"])])[0]
+            target, best = None, None
+            for rep_lab, rep_group in reps:
+                limit = max(threshold, dark_threshold) if color[0] < dark_l and rep_lab[0] < dark_l else threshold
+                dist = float(_delta_e2000(color[None, :], rep_lab[None, :])[0])
+                if dist < limit and (best is None or dist < best):
+                    target, best = rep_group, dist
+            if target is None:
+                reps.append((color, group))
+                kept.append(group)
+            else:
+                target["section_list"].extend(group["section_list"])
+        color_groups[:] = kept
+
+
+def _maestro_rank(key: str, prompt: str, matting_type: str | None, depth: float | None,
+                  image_type: str | None) -> tuple[int, float]:
+    """qwen type text / person / animal puts text / person-* / animal-* entries first (near to far),
+    then foreground near to far, text, background (and unknown) near to far."""
+    if (image_type == "text" and key == TEXT_KEY) or \
+            (image_type in ("person", "animal") and prompt.startswith(f"{image_type}-")):
+        return 0, _near_first(depth)
+    if key == TEXT_KEY:
+        return 2, 0.0
+    if matting_type == "foreground":
+        return 1, _near_first(depth)
+    return 3, _near_first(depth)
 
 
 @app.get("/health")
@@ -505,4 +891,180 @@ def main(req: MainRequest, request: Request):
         "sam3_config": sam3_config,
         "birefnet_config": birefnet_config,
         "sam3_config": sam3_config
+    }
+
+
+@app.post("/maestro")
+def maestro(req: MainRequest, request: Request):
+    """Find object instances in the image. Same request as /main."""
+    try:
+        config = PaintConfig.model_validate(req.config)
+    except ValidationError as e:
+        raise HTTPException(status_code=422, detail=e.errors(include_url=False, include_input=False))
+    image = _decode_image(req.image)
+    if (config.width, config.height) != (None, None) and (config.width, config.height) != image.size:
+        raise HTTPException(
+            status_code=400,
+            detail=f"image is {image.width}x{image.height} but config is {config.width}x{config.height}")
+
+    start = time.time()
+    qwenvl_config = fetch_qwenvl_sections(request.app.state.client, req.image, req.qwenvl_max_new_tokens)
+    qwenvl_ms = int((time.time() - start) * 1000)
+    # qwen lists each class once; sam3 turns those names into instance masks.
+    # sam3 gets the bare name (dog) and results are renamed back to qwen's (animal-dog).
+    object_names: dict[str, str] = {}
+    for name in qwenvl_config.get("objects") or []:
+        object_names.setdefault(_strip_category(name), name)
+    prompts = [name for name in object_names if name != TEXT_PROMPT]
+    sam3_start = time.time()
+    sam3_config = fetch_sam3_sections(request.app.state.client, req.image, prompts) if prompts else {
+        "width": image.width, "height": image.height, "elapsed_ms": 0, "results": []}
+    sam3_ms = int((time.time() - sam3_start) * 1000)
+    results = sam3_config.get("results") or []
+    for result in results:
+        result["prompt"] = object_names.get(result["prompt"], result["prompt"])
+    counts: dict[str, int] = {}
+    for result in results:
+        counts[result["prompt"]] = counts.get(result["prompt"], 0) + 1
+    seen: dict[str, int] = {}
+    instances = []
+    for result in results:
+        prompt = result["prompt"]
+        seen[prompt] = seen.get(prompt, 0) + 1
+        instances.append({
+            "tag": f"{prompt}_{seen[prompt]}" if counts[prompt] > 1 else prompt,
+            "prompt": prompt,
+            "score": result.get("score"),
+            "box": result.get("box"),
+            "path": result.get("path"),
+        })
+
+    hisam_start = time.time()
+    hisam_config = fetch_hisam_sections(request.app.state.client, req.image, [])
+    hisam_ms = int((time.time() - hisam_start) * 1000)
+    text_instances = _text_instances(hisam_config.get("path") or "", image.width, image.height)
+    instances.extend(text_instances)
+    other_instances = _assign_sections(
+        instances, _config_sections(req.config), image.width, image.height, req.text_attach_distance)
+
+    birefnet_start = time.time()
+    birefnet_mask = fetch_birefnet_mask(request.app.state.client, req.image)
+    birefnet_ms = int((time.time() - birefnet_start) * 1000)
+    fg_mask = _decode_mask(birefnet_mask.get("mask") or "", image.width, image.height)
+    for instance in instances:
+        instance["matting_type"], instance["matting_overlap"] = _instance_matting(
+            instance.get("path") or "", fg_mask, req.matting_overlap)
+
+    depth_start = time.time()
+    depth_map = fetch_depth_map(request.app.state.client, req.image, req.depth_input_size)
+    depth_ms = int((time.time() - depth_start) * 1000)
+    depth = _decode_depth(depth_map.get("depth") or "", image.width, image.height)
+    for instance in instances:
+        instance["depth"] = _instance_depth(instance.get("path") or "", depth)
+
+    # Depth clusters before color merging: other_* (foreground and background apart, other_depth_delta) and,
+    # with merge_same_prompt, background instances of one prompt (prompt_depth_delta).
+    buckets: dict[str, list[dict]] = {}
+    for instance in instances:
+        if not instance["section_list"]:
+            continue
+        key = _maestro_entry_key(instance, req.merge_same_prompt)
+        if instance.get("prompt") == OTHER_PROMPT or (
+                req.merge_same_prompt and key != TEXT_KEY and key == instance.get("prompt")
+                and instance.get("matting_type") != "foreground"):
+            buckets.setdefault(key, []).append(instance)
+    cluster_keys: dict[int, str] = {}
+    for key, members in buckets.items():
+        if members[0].get("prompt") == OTHER_PROMPT:
+            cluster_keys.update(_depth_cluster_keys(members, key, req.other_depth_delta))
+        else:
+            cluster_keys.update(_depth_cluster_keys(members, f"{key}_background", req.prompt_depth_delta))
+
+    # Instances merge into entries; each entry's sections merge by color.
+    sampler = Sampler(np.asarray(image), req.sampling, req.inset, req.trim_dark, req.trim_bright)
+    entries: dict[str, dict] = {}
+    tops: dict[int, tuple[float, float]] = {}
+    for instance in instances:
+        if not instance["section_list"]:
+            continue
+        key = cluster_keys.get(id(instance)) or _maestro_entry_key(instance, req.merge_same_prompt)
+        entry = entries.setdefault(key, {"prompt": instance.get("prompt") or "", "tags": [], "weights": [], "sections": []})
+        instance_area = 0
+        for section in instance["section_list"]:
+            path = section.get("path") or ""
+            raster = rasterize_path(path, image.width, image.height)
+            area = int(raster[2].sum()) if raster is not None else 0
+            instance_area += area
+            section_data = {
+                **section,
+                "tag": instance["tag"],
+                "area": area,
+                "delegate_color": sampler.sample(path, section.get("label_pos") or ""),
+            }
+            tops[id(section_data)] = (raster[1], raster[0]) if raster is not None else (float("inf"), float("inf"))
+            entry["sections"].append(section_data)
+        entry["tags"].append(instance["tag"])
+        # Entry depth/matting: instance values weighted by the area of the sections they own.
+        entry["weights"].append(
+            {"depth": instance.get("depth"), "matting_type": instance.get("matting_type"), "area": instance_area})
+
+    image_type = qwenvl_config.get("type")
+    summaries = {key: _summarize_sections(entry["weights"]) for key, entry in entries.items()}
+    # Foreground person entries take their inner groups and order from sam3 semantic order; others merge here.
+    person_keys = [key for key, entry in entries.items()
+                   if entry["prompt"].startswith("person-") and summaries[key][0] == "foreground"]
+    semantic_start = time.time()
+    person_groups = _semantic_person_groups(
+        request.app.state.client, req.image, {key: entries[key]["sections"] for key in person_keys}) \
+        if person_keys else {}
+    semantic_ms = int((time.time() - semantic_start) * 1000)
+    ranked = []
+    section_entry: dict[int, str] = {}
+    for key, entry in entries.items():
+        matting_type, entry_depth = summaries[key]
+        rank = _maestro_rank(key, entry["prompt"], matting_type, entry_depth, image_type)
+        threshold = req.background_delta_e if rank[0] == 3 else req.color_merge_delta_e
+        if key in person_groups:
+            color_groups = person_groups[key]
+        else:
+            color_groups = _merge_color(entry["sections"], threshold, req.dark_l_max, req.maestro_dark_delta_e)
+            if key == TEXT_KEY:
+                color_groups.sort(key=lambda g: min(tops[id(s)] for s in g["section_list"]))
+            else:
+                color_groups.sort(key=lambda g: -sum(s["area"] for s in g["section_list"]))
+        ranked.append((rank, key, entry["tags"], matting_type, entry_depth, color_groups))
+        section_entry.update((id(s), key) for s in entry["sections"])
+    ranked.sort(key=lambda item: item[0])
+    _merge_background_bands(ranked, req.background_band_delta, req.background_delta_e,
+                            req.dark_l_max, req.maestro_dark_delta_e)
+
+    # Output always starts with exactly one empty head group: reuse the input's if it has one.
+    head_given = not config.group_list[0].section_list
+    group_list = [req.config["group_list"][0] if head_given else {"id": 0, "delegate_color": "", "section_list": []}]
+    # A band-merged group lists every entry that has sections in it.
+    entry_groups: dict[str, list[int]] = {}
+    for _, _, _, _, _, color_groups in ranked:
+        for color_group in color_groups:
+            for key in dict.fromkeys(section_entry[id(s)] for s in color_group["section_list"]):
+                entry_groups.setdefault(key, []).append(len(group_list))
+            group_list.append({"id": len(group_list), **color_group})
+    entry_list = [{"key": key, "tags": tags, "matting_type": matting_type, "depth": entry_depth,
+                   "priority": rank[0] == 0, "group_ids": entry_groups.get(key, [])}
+                  for rank, key, tags, matting_type, entry_depth, _ in ranked]
+
+    elapsed_ms = int((time.time() - start) * 1000)
+    logger.info("maestro %dx%d type=%s objects=%d instances=%d text=%d other=%d foreground=%d entries=%d groups=%d "
+                "persons=%d qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
+                image.width, image.height, image_type, len(qwenvl_config.get("objects") or []), len(instances),
+                len(text_instances), len(other_instances),
+                sum(i.get("matting_type") == "foreground" for i in instances), len(entry_list), len(group_list) - 1,
+                len(person_keys), qwenvl_ms, sam3_ms, hisam_ms, birefnet_ms, depth_ms, semantic_ms, elapsed_ms)
+    return {
+        **req.config,
+        "group_list": group_list,
+        "qwenvl_config": qwenvl_config,
+        "instances": instances,
+        "entries": entry_list,
+        "birefnet_mask": birefnet_mask,
+        "depth_map": depth_map,
     }
