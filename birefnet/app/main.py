@@ -7,6 +7,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Literal
 
+import numpy as np
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from PIL import Image, UnidentifiedImageError
@@ -65,6 +66,13 @@ class MattingPointsResponse(BaseModel):
     scores: list[float | None] = Field(..., description="subject score 0-1 per point, the /matting alpha / 255")
 
 
+class MattingMaskResponse(BaseModel):
+    width: int
+    height: int
+    elapsed_ms: int
+    mask: str = Field(..., description="base64 grayscale PNG, 0-255, higher means more likely foreground")
+
+
 def _decode_image(data: str) -> Image.Image:
     if data.startswith("data:"):
         data = data.split(",", 1)[-1]
@@ -115,3 +123,19 @@ def matting_points(req: MattingPointsRequest):
                 image.width, image.height, len(types), types.count("foreground"), elapsed_ms)
     return MattingPointsResponse(
         width=image.width, height=image.height, elapsed_ms=elapsed_ms, types=types, scores=scores)
+
+
+@app.post("/matting_mask", response_model=MattingMaskResponse)
+def matting_mask(req: MattingRequest):
+    image = _decode_image(req.image)
+    start = time.time()
+    mask = state["model"].subject_mask(image)
+    mask_u8 = np.clip(np.rint(mask * 255), 0, 255).astype(np.uint8)
+    elapsed_ms = int((time.time() - start) * 1000)
+    logger.info("matting_mask %dx%d %dms", image.width, image.height, elapsed_ms)
+    return MattingMaskResponse(
+        width=image.width,
+        height=image.height,
+        elapsed_ms=elapsed_ms,
+        mask=_encode_png(Image.fromarray(mask_u8, mode="L")),
+    )
