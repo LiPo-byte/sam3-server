@@ -129,6 +129,9 @@ class MainRequest(BaseModel):
     text_attach_distance: int = Field(
         20, ge=0, le=200, description="maestro: unmatched sections with more than half their area within this many "
                                       "px of the text strokes (outlines, shadows) join the text; 0 disables")
+    debug: bool = Field(
+        False, description="maestro: true adds tag/area/delegate_color to sections and qwenvl_config, instances, "
+                           "entries, birefnet_mask, depth_map to the response; false returns only the config")
 
 
 
@@ -1010,6 +1013,7 @@ def maestro(req: MainRequest, request: Request):
     sampler = Sampler(np.asarray(image), req.sampling, req.inset, req.trim_dark, req.trim_bright)
     entries: dict[str, dict] = {}
     tops: dict[int, tuple[float, float]] = {}
+    originals: dict[int, dict] = {}
     for instance in instances:
         if not instance["section_list"]:
             continue
@@ -1028,6 +1032,7 @@ def maestro(req: MainRequest, request: Request):
                 "delegate_color": sampler.sample(path, section.get("label_pos") or ""),
             }
             tops[id(section_data)] = (raster[1], raster[0]) if raster is not None else (float("inf"), float("inf"))
+            originals[id(section_data)] = section
             entry["sections"].append(section_data)
         entry["tags"].append(instance["tag"])
         # Entry depth/matting: instance values weighted by the area of the sections they own.
@@ -1073,6 +1078,9 @@ def maestro(req: MainRequest, request: Request):
         for color_group in color_groups:
             for key in dict.fromkeys(section_entry[id(s)] for s in color_group["section_list"]):
                 entry_groups.setdefault(key, []).append(len(group_list))
+            if not req.debug:
+                color_group = {**color_group,
+                               "section_list": [originals[id(s)] for s in color_group["section_list"]]}
             group_list.append({"id": len(group_list), **color_group})
     entry_list = [{"key": key, "tags": tags, "matting_type": matting_type, "depth": entry_depth,
                    "priority": rank[0] == 0, "group_ids": entry_groups.get(key, [])}
@@ -1085,6 +1093,8 @@ def maestro(req: MainRequest, request: Request):
                 len(text_instances), len(other_instances),
                 sum(i.get("matting_type") == "foreground" for i in instances), len(entry_list), len(group_list) - 1,
                 len(person_keys), qwenvl_ms, sam3_ms, hisam_ms, birefnet_ms, depth_ms, semantic_ms, elapsed_ms)
+    if not req.debug:
+        return {**req.config, "group_list": group_list}
     return {
         **req.config,
         "group_list": group_list,
