@@ -18,6 +18,7 @@ from app.svg_raster import rasterize_path
 from app.color import _rgb_to_lab, _delta_e2000
 
 from .recolor import Sampler
+from .small_regions import ADJACENT_GAP_RATIO, apply_small_region_rules, normalize_path, small_paths
 from .svg_path import mask_to_svg_path
 from .svg_raster import rasterize_path
 
@@ -129,6 +130,14 @@ class MainRequest(BaseModel):
     text_attach_distance: int = Field(
         20, ge=0, le=200, description="maestro: unmatched sections with more than half their area within this many "
                                       "px of the text strokes (outlines, shadows) join the text; 0 disables")
+    small_region_rules: bool = Field(
+        True, description="maestro: apply cvat submit rules to the sections listed in config detect_smaller_regions: "
+                          "no group of only small sections; with >= 12 groups, each of the first/last 10 groups has "
+                          "at most 10 sections, groups with small sections stay out of the first/last 5 and at most "
+                          "2 in a row; no effect when the config has no detect_smaller_regions")
+    person_merge_in_order: bool = Field(
+        False, description="maestro: after semantic ordering, merge each person's similar colors into the earliest "
+                           "matching group (color_merge_delta_e, maestro_dark_delta_e); false keeps sam3's groups")
     debug: bool = Field(
         False, description="maestro: true adds tag/area/delegate_color to sections and qwenvl_config, instances, "
                            "entries, birefnet_mask, depth_map to the response; false returns only the config")
@@ -1013,6 +1022,7 @@ def maestro(req: MainRequest, request: Request):
     sampler = Sampler(np.asarray(image), req.sampling, req.inset, req.trim_dark, req.trim_bright)
     entries: dict[str, dict] = {}
     tops: dict[int, tuple[float, float]] = {}
+    boxes: dict[int, np.ndarray] = {}
     originals: dict[int, dict] = {}
     for instance in instances:
         if not instance["section_list"]:
@@ -1032,6 +1042,9 @@ def maestro(req: MainRequest, request: Request):
                 "delegate_color": sampler.sample(path, section.get("label_pos") or ""),
             }
             tops[id(section_data)] = (raster[1], raster[0]) if raster is not None else (float("inf"), float("inf"))
+            boxes[id(section_data)] = np.array(
+                [raster[0], raster[1], raster[0] + raster[2].shape[1], raster[1] + raster[2].shape[0]]
+                if raster is not None else [0, 0, image.width, image.height], np.float32)
             originals[id(section_data)] = section
             entry["sections"].append(section_data)
         entry["tags"].append(instance["tag"])
@@ -1056,7 +1069,8 @@ def maestro(req: MainRequest, request: Request):
         rank = _maestro_rank(key, entry["prompt"], matting_type, entry_depth, image_type)
         threshold = req.background_delta_e if rank[0] == 3 else req.color_merge_delta_e
         if key in person_groups:
-            color_groups = _merge_in_order(person_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e)
+            color_groups = _merge_in_order(person_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e) \
+                if req.person_merge_in_order else person_groups[key]
         else:
             color_groups = _merge_color(entry["sections"], threshold, req.dark_l_max, req.maestro_dark_delta_e)
             if key == TEXT_KEY:
@@ -1072,27 +1086,40 @@ def maestro(req: MainRequest, request: Request):
     # Output always starts with exactly one empty head group: reuse the input's if it has one.
     head_given = not config.group_list[0].section_list
     group_list = [req.config["group_list"][0] if head_given else {"id": 0, "delegate_color": "", "section_list": []}]
+    ordered = [color_group for *_, color_groups in ranked for color_group in color_groups]
+    small = small_paths(req.config) if req.small_region_rules else set()
+    if small:
+        def is_small(section: dict) -> bool:
+            return normalize_path(section.get("path")) in small
+
+        apply_small_region_rules(ordered, is_small, boxes, section_entry,
+                                 ADJACENT_GAP_RATIO * float(np.hypot(image.width, image.height)))
+        if req.debug:
+            for color_group in ordered:
+                for s in color_group["section_list"]:
+                    s["small"] = is_small(s)
     # A band-merged group lists every entry that has sections in it.
     entry_groups: dict[str, list[int]] = {}
-    for _, _, _, _, _, color_groups in ranked:
-        for color_group in color_groups:
-            for key in dict.fromkeys(section_entry[id(s)] for s in color_group["section_list"]):
-                entry_groups.setdefault(key, []).append(len(group_list))
-            if not req.debug:
-                color_group = {**color_group,
-                               "section_list": [originals[id(s)] for s in color_group["section_list"]]}
-            group_list.append({"id": len(group_list), **color_group})
+    for color_group in ordered:
+        for key in dict.fromkeys(section_entry[id(s)] for s in color_group["section_list"]):
+            entry_groups.setdefault(key, []).append(len(group_list))
+        if not req.debug:
+            color_group = {**color_group,
+                           "section_list": [originals[id(s)] for s in color_group["section_list"]]}
+        group_list.append({"id": len(group_list), **color_group})
     entry_list = [{"key": key, "tags": tags, "matting_type": matting_type, "depth": entry_depth,
                    "priority": rank[0] == 0, "group_ids": entry_groups.get(key, [])}
                   for rank, key, tags, matting_type, entry_depth, _ in ranked]
 
     elapsed_ms = int((time.time() - start) * 1000)
     logger.info("maestro %dx%d type=%s objects=%d instances=%d text=%d other=%d foreground=%d entries=%d groups=%d "
-                "persons=%d qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
+                "small=%d persons=%d qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
                 image.width, image.height, image_type, len(qwenvl_config.get("objects") or []), len(instances),
                 len(text_instances), len(other_instances),
                 sum(i.get("matting_type") == "foreground" for i in instances), len(entry_list), len(group_list) - 1,
-                len(person_keys), qwenvl_ms, sam3_ms, hisam_ms, birefnet_ms, depth_ms, semantic_ms, elapsed_ms)
+                len(small), len(person_keys), qwenvl_ms, sam3_ms, hisam_ms, birefnet_ms, depth_ms, semantic_ms,
+                elapsed_ms)
+
     if not req.debug:
         return {**req.config, "group_list": group_list}
     return {
