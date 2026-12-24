@@ -10,6 +10,7 @@
     WATERMARK_URL        wmdetect 根地址，例如 http://127.0.0.1:32102，不配则不接水印
     SAM3_URL             sam3 根地址，例如 http://127.0.0.1:32100，不配则不接 SAM3
     BIREFNET_URL         birefnet 根地址，例如 http://127.0.0.1:32101，不配则不接 BiRefNet
+    PIPELINE_URL         pipeline 根地址，例如 http://127.0.0.1:32105，不配则不接 Maestro
 """
 
 import asyncio
@@ -23,6 +24,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 service("watermark", os.environ.get("WATERMARK_URL", ""))
 service("sam3", os.environ.get("SAM3_URL", ""))
 service("birefnet", os.environ.get("BIREFNET_URL", ""))
+service("pipeline", os.environ.get("PIPELINE_URL", ""))
 
 
 async def main() -> None:
@@ -33,7 +35,7 @@ async def main() -> None:
     if not token:
         raise SystemExit("需要 GPU_WORKER_TOKEN")
     if not SERVICES:
-        raise SystemExit("没有可用服务，至少配置 WATERMARK_URL、SAM3_URL 或 BIREFNET_URL")
+        raise SystemExit("没有可用服务，至少配置 WATERMARK_URL、SAM3_URL、BIREFNET_URL 或 PIPELINE_URL")
     delay = 1
     while True:
         try:
