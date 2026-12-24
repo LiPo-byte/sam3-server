@@ -693,6 +693,32 @@ def _depth_cluster_keys(members: list[dict], base: str, delta: float) -> dict[in
     return keys
 
 
+def _merge_in_order(color_groups: list[dict], threshold: float, dark_l: float,
+                    dark_threshold: float) -> list[dict]:
+    """Merge similar colors across already ordered groups: walking in order, a group joins the closest earlier
+    group under the threshold (dark rule as in _merge_color), so the merged group stays where that color first
+    appears and keeps its color. Groups without a color are kept as they are."""
+    reps: list[tuple[np.ndarray, dict]] = []
+    kept = []
+    for group in color_groups:
+        if not group.get("delegate_color"):
+            kept.append(group)
+            continue
+        color = _rgb_to_lab([hex_to_rgb(group["delegate_color"])])[0]
+        target, best = None, None
+        for rep_lab, rep_group in reps:
+            limit = max(threshold, dark_threshold) if color[0] < dark_l and rep_lab[0] < dark_l else threshold
+            dist = float(_delta_e2000(color[None, :], rep_lab[None, :])[0])
+            if dist < limit and (best is None or dist < best):
+                target, best = rep_group, dist
+        if target is None:
+            reps.append((color, group))
+            kept.append(group)
+        else:
+            target["section_list"].extend(group["section_list"])
+    return kept
+
+
 def _merge_background_bands(ranked: list[tuple], band_delta: float, threshold: float, dark_l: float,
                             dark_threshold: float) -> None:
     """Merge similar colors across background entries (rank tier 3, already near to far) of one depth band.
@@ -1025,7 +1051,7 @@ def maestro(req: MainRequest, request: Request):
         rank = _maestro_rank(key, entry["prompt"], matting_type, entry_depth, image_type)
         threshold = req.background_delta_e if rank[0] == 3 else req.color_merge_delta_e
         if key in person_groups:
-            color_groups = person_groups[key]
+            color_groups = _merge_in_order(person_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e)
         else:
             color_groups = _merge_color(entry["sections"], threshold, req.dark_l_max, req.maestro_dark_delta_e)
             if key == TEXT_KEY:
