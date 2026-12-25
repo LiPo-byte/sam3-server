@@ -50,6 +50,8 @@ CATEGORY_PREFIXES = ("animal-", "person-")
 # sam3 does not find text; hisam stroke components become text instances instead.
 TEXT_PROMPT = "text"
 TEXT_MIN_AREA = 4
+# Same-color text stays one group only while neighbouring sections' vertical gap is within this many px.
+TEXT_Y_GAP = 16
 # Sections that miss every instance become their own other_* instances.
 OTHER_PROMPT = "other"
 SECTION_HIT_RATIO = 0.5
@@ -130,6 +132,9 @@ class MainRequest(BaseModel):
     text_attach_distance: int = Field(
         20, ge=0, le=200, description="maestro: unmatched sections with more than half their area within this many "
                                       "px of the text strokes (outlines, shadows) join the text; 0 disables")
+    text_bbox_attach: bool = Field(
+        True, description="maestro: an other section whose whole path lies inside one text bbox joins that text "
+                          "and is sorted with the text")
     small_region_rules: bool = Field(
         True, description="maestro: apply cvat submit rules to the sections listed in config detect_smaller_regions: "
                           "no group of only small sections; with >= 12 groups, each of the first/last 10 groups has "
@@ -186,6 +191,44 @@ def _merge_color(section_list: list[dict], threshold: float = 10, dark_l: float 
     if uncolored:
         groups.append({"delegate_color": "", "section_list": uncolored})
     return groups
+
+
+def _split_text_ygap(color_groups: list[dict], boxes: dict[int, np.ndarray],
+                     max_gap: int = TEXT_Y_GAP) -> list[dict]:
+    """Split a text color group when sections are separated by more than `max_gap` px vertically.
+
+    Horizontal distance is ignored, so one line stays together. Sections whose y-ranges overlap or
+    sit within `max_gap` chain into the same group.
+    """
+    split = []
+    for group in color_groups:
+        sections = group["section_list"]
+        n = len(sections)
+        if n <= 1:
+            split.append(group)
+            continue
+        parent = list(range(n))
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        ys = [(float(boxes[id(s)][1]), float(boxes[id(s)][3])) for s in sections]
+        for i in range(n):
+            for j in range(i + 1, n):
+                gap = max(0.0, max(ys[i][0], ys[j][0]) - min(ys[i][1], ys[j][1]))
+                if gap <= max_gap:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[rj] = ri
+        clusters: dict[int, list] = {}
+        for i, section in enumerate(sections):
+            clusters.setdefault(find(i), []).append(section)
+        for members in clusters.values():
+            split.append({"delegate_color": group["delegate_color"], "section_list": members})
+    return split
 
 
 def _attach_to_neighbors(instances: dict[str, tuple[int, list[dict]]], others: list[tuple[int, dict]],
@@ -605,6 +648,44 @@ def _attach_to_text(texts: list[tuple[dict, tuple]], sections: list[dict], width
     return rest
 
 
+def _fully_inside_box(raster, box: list[float]) -> bool:
+    """True when every painted pixel of the section lies inside box [left, top, right, bottom)."""
+    if raster is None or not box:
+        return False
+    x0, y0, crop = raster
+    ys, xs = np.where(crop > 0)
+    if len(xs) == 0:
+        return False
+    left, top, right, bottom = box
+    return (x0 + int(xs.min()) >= left and x0 + int(xs.max()) < right
+            and y0 + int(ys.min()) >= top and y0 + int(ys.max()) < bottom)
+
+
+def _attach_other_in_text_bbox(instances: list[dict], width: int, height: int) -> None:
+    """Give each text_N its stroke bbox; other sections entirely inside one bbox join that text."""
+    texts = [instance for instance in instances if instance.get("prompt") == TEXT_PROMPT and instance.get("box")]
+    if not texts:
+        return
+    claimed = []
+    for instance in instances:
+        if instance.get("prompt") != OTHER_PROMPT:
+            continue
+        kept = []
+        for section in instance.get("section_list") or []:
+            raster = rasterize_path(section.get("path") or "", width, height)
+            containers = [text for text in texts if _fully_inside_box(raster, text["box"])]
+            if not containers:
+                kept.append(section)
+                continue
+            # Overlapping letter boxes: the smaller box is the tighter owner.
+            owner = min(containers, key=lambda text: (
+                (text["box"][2] - text["box"][0]) * (text["box"][3] - text["box"][1]), text.get("tag") or ""))
+            claimed.append((owner, section))
+        instance["section_list"] = kept
+    for owner, section in claimed:
+        owner["section_list"].append(section)
+
+
 def _assign_sections(instances: list[dict], sections: list[dict], width: int, height: int,
                      text_distance: int = 0) -> list[dict]:
     """Assign each section to one instance; leftovers become other_1, other_2, ...
@@ -984,6 +1065,8 @@ def maestro(req: MainRequest, request: Request):
     instances.extend(text_instances)
     other_instances = _assign_sections(
         instances, _config_sections(req.config), image.width, image.height, req.text_attach_distance)
+    if req.text_bbox_attach:
+        _attach_other_in_text_bbox(instances, image.width, image.height)
 
     birefnet_start = time.time()
     birefnet_mask = fetch_birefnet_mask(request.app.state.client, req.image)
@@ -1067,13 +1150,14 @@ def maestro(req: MainRequest, request: Request):
     for key, entry in entries.items():
         matting_type, entry_depth = summaries[key]
         rank = _maestro_rank(key, entry["prompt"], matting_type, entry_depth, image_type)
-        threshold = req.background_delta_e if rank[0] == 3 else req.color_merge_delta_e
+        threshold = req.background_delta_e if rank[0] == 3 or key == TEXT_KEY else req.color_merge_delta_e
         if key in person_groups:
             color_groups = _merge_in_order(person_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e) \
                 if req.person_merge_in_order else person_groups[key]
         else:
             color_groups = _merge_color(entry["sections"], threshold, req.dark_l_max, req.maestro_dark_delta_e)
             if key == TEXT_KEY:
+                color_groups = _split_text_ygap(color_groups, boxes)
                 color_groups.sort(key=lambda g: min(tops[id(s)] for s in g["section_list"]))
             else:
                 color_groups.sort(key=lambda g: -sum(s["area"] for s in g["section_list"]))
