@@ -51,6 +51,8 @@ ANIMAL_STAGE_PROMPTS = {
 }
 # subject=animal：颜色相似度 >= 此值（ΔE <= 3）时不纯区块也能合并，如一只带高光、一只不带的两只角
 ANIMAL_IMPURE_SIMILARITY = 0.97
+# subject=animal：装饰合并的距离上限 = merge_gap_ratio × 此值；一件装饰上的同色花纹常被隔开，比身体放宽
+ANIMAL_DECOR_GAP_SCALE = 2
 ASSIGN_ORDER = ["decor", "face", "hair", "apparel", "body", "background"]
 # 排序：头部（脸 → 眼镜/耳环 → 头发 → 其余头部装饰）→ 身体（皮肤/其余装饰/穿戴混排，水平条带从上往下）→ other → background
 # 没识别到脸时，按细类判断哪些装饰属于头部
@@ -132,6 +134,9 @@ class SemanticOrderRequest(BaseModel):
         50, ge=0, description="区块内部最大 ΔE 达到此值（且主色占比够低）视为不纯，不参与相近色合并；0 关闭")
     impure_dominant_ratio: float = Field(
         0.34, ge=0, le=1, description="主色邻域像素占比上限，与 impure_delta_e 同时满足才标不纯")
+    use_section_color: bool = Field(
+        False, description="true：用 section 传入的 delegate_color 判断合并，没传或格式不对的仍自己取色；false：全部自己取色。"
+                           "是否不纯始终按图片像素判断")
     decor_prompts: list[str] | None = Field(None, description="覆盖默认装饰 prompt，具体词放前面")
     apparel_prompts: list[str] | None = Field(None, description="覆盖默认穿戴 prompt，具体词放前面")
     background_prompts: list[str] | None = Field(None, description="覆盖默认背景 prompt，如 ['sky','wall','floor','background']")
@@ -235,8 +240,10 @@ def _parse_label_pos(label_pos: str) -> tuple[tuple[float, float] | None, float]
 
 
 def _prepare_section(image: np.ndarray, section: SemanticOrderSection,
-                     impure_delta_e: float, impure_dominant_ratio: float) -> _Sec:
+                     impure_delta_e: float, impure_dominant_ratio: float,
+                     use_section_color: bool = False) -> _Sec:
     item = section.model_dump()
+    given_color = str(item.get("delegate_color") or "") if use_section_color else ""
     height, width = image.shape[:2]
     xy, r = _parse_label_pos(section.label_pos)
     raster = rasterize_path(section.path or "", width, height)
@@ -260,6 +267,8 @@ def _prepare_section(image: np.ndarray, section: SemanticOrderSection,
         ix, iy = int(xy[0]), int(xy[1])
         if 0 <= ix < width and 0 <= iy < height:
             color = _to_hex(image[iy, ix])
+    if _hex_to_lab(given_color) is not None:
+        color = given_color
     if box is None:
         if xy:
             box = np.array([xy[0] - r, xy[1] - r, xy[0] + r, xy[1] + r], np.float32)
@@ -780,7 +789,8 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
         assigned: list[tuple[_Sec, str, str]] = []
         for group in req.group_list:
             for section in group.section_list:
-                sec = _prepare_section(image_np, section, req.impure_delta_e, req.impure_dominant_ratio)
+                sec = _prepare_section(image_np, section, req.impure_delta_e, req.impure_dominant_ratio,
+                                       req.use_section_color)
                 stage, prompt, cov = _assign(sec, unions, mask_areas, specific, tiers,
                                              req.coverage_ratio, req.nested_coverage_ratio)
                 if animal and stage == "other":
@@ -809,8 +819,8 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
             by_stage[stage].extend(_merge_bucket(
                 secs, stage, label,
                 min_similarity=_similarity_for(req, stage, label),
-                gap_px=req.merge_gap_ratio * diag
-                if stage in SPATIAL_MERGE_STAGES or (animal and stage == "decor") else 0,
+                gap_px=req.merge_gap_ratio * diag * ANIMAL_DECOR_GAP_SCALE if animal and stage == "decor"
+                else req.merge_gap_ratio * diag if stage in SPATIAL_MERGE_STAGES else 0,
                 large_area_px=large_area_px,
                 block_impure=not pair,
                 sector=sector,
