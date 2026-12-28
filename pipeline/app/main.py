@@ -143,6 +143,17 @@ class MainRequest(BaseModel):
     person_merge_in_order: bool = Field(
         False, description="maestro: after semantic ordering, merge each person's similar colors into the earliest "
                            "matching group (color_merge_delta_e, maestro_dark_delta_e); false keeps sam3's groups")
+    animal_semantic_order: bool = Field(
+        True, description="maestro: foreground animal entries take inner groups and order from sam3 "
+                          "/segment_semantic_order, in the same call as foreground persons; false keeps color merge "
+                          "then area order")
+    foreground_subject_priority: bool = Field(
+        True, description="maestro: foreground person-* entries rank first, then foreground animal-* entries, "
+                          "each near to far, regardless of qwen type; false keeps the old type-matched priority")
+    subject_tag_ratio: float = Field(
+        0.5, ge=0, le=1, description="maestro: person-*/animal-* are decided per tag (flower_1, other_3...): a tag "
+                                     "with more than this share of its total section area inside a subject mask "
+                                     "joins that subject as a whole")
     debug: bool = Field(
         False, description="maestro: true adds tag/area/delegate_color to sections and qwenvl_config, instances, "
                            "entries, birefnet_mask, depth_map to the response; false returns only the config")
@@ -453,7 +464,7 @@ def _strip_category(name: str) -> str:
 def fetch_sam3_sections(client: httpx.Client, image: str, prompts: list[str]) -> dict:
     """Call sam3 /segment with default params; returns {width, height, elapsed_ms, results: [{prompt, score, box, path}]}."""
     try:
-        resp = client.post(f"{SAM3_URL}/segment", json={"image": image, "prompts": prompts}, timeout=SAM3_TIMEOUT)
+        resp = client.post(f"{SAM3_URL}/segment", json={"image": image, "prompts": prompts, "mask_threshold": 0.3}, timeout=SAM3_TIMEOUT)
     except httpx.TimeoutException as e:
         raise HTTPException(status_code=504, detail="sam3 segment timed out") from e
     except httpx.HTTPError as e:
@@ -686,13 +697,32 @@ def _attach_other_in_text_bbox(instances: list[dict], width: int, height: int) -
         owner["section_list"].append(section)
 
 
+def _tag_subject(sections: list[dict], subjects: list[tuple[dict, tuple]], ratio: float, width: int,
+                 height: int) -> dict | None:
+    """The person-*/animal-* instance holding more than `ratio` of the sections' total area, else None.
+    When several do, the larger share wins, then person over animal."""
+    inside, total = [0.0] * len(subjects), 0
+    for section in sections:
+        raster = rasterize_path(section.get("path") or "", width, height)
+        area = int(raster[2].sum()) if raster is not None else 0
+        total += area
+        for i, (_, subject_raster) in enumerate(subjects):
+            inside[i] += _overlap_ratio(raster, subject_raster) * area
+    over = [(share / total, subject["prompt"].startswith("person-"), i)
+            for i, (share, (subject, _)) in enumerate(zip(inside, subjects)) if total and share / total > ratio]
+    return subjects[max(over)[2]][0] if over else None
+
+
 def _assign_sections(instances: list[dict], sections: list[dict], width: int, height: int,
-                     text_distance: int = 0) -> list[dict]:
+                     text_distance: int = 0, subject_tag_ratio: float = 0.5) -> list[dict]:
     """Assign each section to one instance; leftovers become other_1, other_2, ...
 
     A section hits an instance when its label_pos falls inside that instance's mask, or when more than
     half its area falls inside it. Text hits win over SAM3 hits; among SAM3 hits the highest score wins,
     then the larger overlap. Leftovers near the text strokes join the text first (_attach_to_text).
+
+    Persons and animals take no part in these per-section hits. Each resulting tag, and each leftover
+    section (a tag of its own), joins a subject as a whole when _tag_subject finds one.
     """
     rasters = [rasterize_path(instance.get("path") or "", width, height) for instance in instances]
     for instance in instances:
@@ -704,6 +734,8 @@ def _assign_sections(instances: list[dict], sections: list[dict], width: int, he
         section_raster = rasterize_path(section.get("path") or "", width, height)
         hits = []
         for instance, raster in zip(instances, rasters):
+            if (instance.get("prompt") or "").startswith(CATEGORY_PREFIXES):
+                continue
             overlap = _overlap_ratio(section_raster, raster)
             if overlap > SECTION_HIT_RATIO or (point and _point_in(raster, px, py)):
                 hits.append((instance, overlap))
@@ -716,6 +748,21 @@ def _assign_sections(instances: list[dict], sections: list[dict], width: int, he
         else:
             chosen = max(hits, key=lambda hit: (hit[0].get("score") or 0, hit[1]))[0]
         chosen["section_list"].append(section)
+
+    subjects = [(instance, raster) for instance, raster in zip(instances, rasters)
+                if (instance.get("prompt") or "").startswith(CATEGORY_PREFIXES) and raster is not None]
+    moves = [(_tag_subject(instance["section_list"], subjects, subject_tag_ratio, width, height), instance)
+             for instance in instances if instance["section_list"]]
+    for subject, instance in moves:
+        if subject is not None:
+            subject["section_list"].extend(instance["section_list"])
+            instance["section_list"] = []
+    # Before _attach_to_text, so text halos do not take sections lying on a subject.
+    rest = []
+    for section in leftovers:
+        subject = _tag_subject([section], subjects, subject_tag_ratio, width, height)
+        (rest if subject is None else subject["section_list"]).append(section)
+    leftovers = rest
     texts = [(instance, raster) for instance, raster in zip(instances, rasters)
              if instance.get("prompt") == TEXT_PROMPT and raster is not None]
     leftovers = _attach_to_text(texts, leftovers, width, height, text_distance)
@@ -813,17 +860,18 @@ def _merge_in_order(color_groups: list[dict], threshold: float, dark_l: float,
 
 
 def _merge_background_bands(ranked: list[tuple], band_delta: float, threshold: float, dark_l: float,
-                            dark_threshold: float) -> None:
-    """Merge similar colors across background entries (rank tier 3, already near to far) of one depth band.
+                            dark_threshold: float, background_tier: int = 3) -> None:
+    """Merge similar colors across background entries (already near to far) of one depth band.
 
     Walking near to far, a band takes every entry within band_delta of its nearest entry. Inside a band a color
     group joins the closest earlier group under the threshold (dark rule as in _merge_color), so the merged group
     stays where that color first appears. color_groups lists in `ranked` are edited in place.
+    background_tier is 3 by default, or 4 when foreground_subject_priority inserts an animal tier.
     """
     reps: list[tuple[np.ndarray, dict]] = []
     started, anchor = False, None
     for rank, _, _, _, depth, color_groups in ranked:
-        if rank[0] != 3:
+        if rank[0] != background_tier:
             continue
         if not started or (depth is None) != (anchor is None) or (depth is not None and anchor - depth > band_delta):
             started, anchor, reps = True, depth, []
@@ -848,17 +896,25 @@ def _merge_background_bands(ranked: list[tuple], band_delta: float, threshold: f
 
 
 def _maestro_rank(key: str, prompt: str, matting_type: str | None, depth: float | None,
-                  image_type: str | None) -> tuple[int, float]:
-    """qwen type text / person / animal puts text / person-* / animal-* entries first (near to far),
-    then foreground near to far, text, background (and unknown) near to far."""
-    if (image_type == "text" and key == TEXT_KEY) or \
-            (image_type in ("person", "animal") and prompt.startswith(f"{image_type}-")):
+                  image_type: str | None, foreground_subject_priority: bool = True) -> tuple[int, float]:
+    """Foreground person-* first, then foreground animal-*, each near to far. Other foreground follows,
+    then text, then background. qwen type text still puts the text entry first. Background stays tier 3
+    when foreground_subject_priority is false, and tier 4 when it is true."""
+    if image_type == "text" and key == TEXT_KEY:
+        return 0, _near_first(depth)
+    if foreground_subject_priority and image_type != "text":
+        if matting_type == "foreground" and prompt.startswith("person-"):
+            return 0, _near_first(depth)
+        if matting_type == "foreground" and prompt.startswith("animal-"):
+            return 1, _near_first(depth)
+    elif not foreground_subject_priority and image_type in ("person", "animal") and \
+            prompt.startswith(f"{image_type}-"):
         return 0, _near_first(depth)
     if key == TEXT_KEY:
-        return 2, 0.0
+        return (3 if foreground_subject_priority else 2), 0.0
     if matting_type == "foreground":
-        return 1, _near_first(depth)
-    return 3, _near_first(depth)
+        return (2 if foreground_subject_priority else 1), _near_first(depth)
+    return (4 if foreground_subject_priority else 3), _near_first(depth)
 
 
 @app.get("/health")
@@ -1064,7 +1120,8 @@ def maestro(req: MainRequest, request: Request):
     text_instances = _text_instances(hisam_config.get("path") or "", image.width, image.height)
     instances.extend(text_instances)
     other_instances = _assign_sections(
-        instances, _config_sections(req.config), image.width, image.height, req.text_attach_distance)
+        instances, _config_sections(req.config), image.width, image.height, req.text_attach_distance,
+        req.subject_tag_ratio)
     if req.text_bbox_attach:
         _attach_other_in_text_bbox(instances, image.width, image.height)
 
@@ -1137,23 +1194,30 @@ def maestro(req: MainRequest, request: Request):
 
     image_type = qwenvl_config.get("type")
     summaries = {key: _summarize_sections(entry["weights"]) for key, entry in entries.items()}
-    # Foreground person entries take their inner groups and order from sam3 semantic order; others merge here.
+    # Foreground person entries, and with animal_semantic_order foreground animal entries, take their inner
+    # groups and order from one sam3 semantic-order call; others merge here.
     person_keys = [key for key, entry in entries.items()
                    if entry["prompt"].startswith("person-") and summaries[key][0] == "foreground"]
+    animal_keys = [key for key, entry in entries.items()
+                   if req.animal_semantic_order and entry["prompt"].startswith("animal-")
+                   and summaries[key][0] == "foreground"]
+    semantic_keys = person_keys + animal_keys
     semantic_start = time.time()
-    person_groups = _semantic_person_groups(
-        request.app.state.client, req.image, {key: entries[key]["sections"] for key in person_keys}) \
-        if person_keys else {}
+    semantic_groups = _semantic_person_groups(
+        request.app.state.client, req.image, {key: entries[key]["sections"] for key in semantic_keys}) \
+        if semantic_keys else {}
     semantic_ms = int((time.time() - semantic_start) * 1000)
     ranked = []
     section_entry: dict[int, str] = {}
+    background_tier = 4 if req.foreground_subject_priority else 3
     for key, entry in entries.items():
         matting_type, entry_depth = summaries[key]
-        rank = _maestro_rank(key, entry["prompt"], matting_type, entry_depth, image_type)
-        threshold = req.background_delta_e if rank[0] == 3 or key == TEXT_KEY else req.color_merge_delta_e
-        if key in person_groups:
-            color_groups = _merge_in_order(person_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e) \
-                if req.person_merge_in_order else person_groups[key]
+        rank = _maestro_rank(key, entry["prompt"], matting_type, entry_depth, image_type,
+                             req.foreground_subject_priority)
+        threshold = req.background_delta_e if rank[0] == background_tier or key == TEXT_KEY else req.color_merge_delta_e
+        if key in semantic_groups:
+            color_groups = _merge_in_order(semantic_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e) \
+                if req.person_merge_in_order and key in person_keys else semantic_groups[key]
         else:
             color_groups = _merge_color(entry["sections"], threshold, req.dark_l_max, req.maestro_dark_delta_e)
             if key == TEXT_KEY:
@@ -1165,7 +1229,7 @@ def maestro(req: MainRequest, request: Request):
         section_entry.update((id(s), key) for s in entry["sections"])
     ranked.sort(key=lambda item: item[0])
     _merge_background_bands(ranked, req.background_band_delta, req.background_delta_e,
-                            req.dark_l_max, req.maestro_dark_delta_e)
+                            req.dark_l_max, req.maestro_dark_delta_e, background_tier)
 
     # Output always starts with exactly one empty head group: reuse the input's if it has one.
     head_given = not config.group_list[0].section_list
@@ -1192,17 +1256,19 @@ def maestro(req: MainRequest, request: Request):
                            "section_list": [originals[id(s)] for s in color_group["section_list"]]}
         group_list.append({"id": len(group_list), **color_group})
     entry_list = [{"key": key, "tags": tags, "matting_type": matting_type, "depth": entry_depth,
-                   "priority": rank[0] == 0, "group_ids": entry_groups.get(key, [])}
+                   "priority": rank[0] == 0 or (req.foreground_subject_priority and image_type != "text"
+                                                and rank[0] == 1),
+                   "group_ids": entry_groups.get(key, [])}
                   for rank, key, tags, matting_type, entry_depth, _ in ranked]
 
     elapsed_ms = int((time.time() - start) * 1000)
     logger.info("maestro %dx%d type=%s objects=%d instances=%d text=%d other=%d foreground=%d entries=%d groups=%d "
-                "small=%d persons=%d qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
+                "small=%d persons=%d animals=%d qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
                 image.width, image.height, image_type, len(qwenvl_config.get("objects") or []), len(instances),
                 len(text_instances), len(other_instances),
                 sum(i.get("matting_type") == "foreground" for i in instances), len(entry_list), len(group_list) - 1,
-                len(small), len(person_keys), qwenvl_ms, sam3_ms, hisam_ms, birefnet_ms, depth_ms, semantic_ms,
-                elapsed_ms)
+                len(small), len(person_keys), len(animal_keys), qwenvl_ms, sam3_ms, hisam_ms, birefnet_ms, depth_ms,
+                semantic_ms, elapsed_ms)
 
     if not req.debug:
         return {**req.config, "group_list": group_list}
