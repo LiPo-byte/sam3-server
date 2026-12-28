@@ -15,7 +15,7 @@ import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Annotated, Callable
+from typing import Annotated, Callable, Literal
 
 import numpy as np
 from fastapi import APIRouter, HTTPException
@@ -38,6 +38,16 @@ DEFAULT_STAGE_PROMPTS = {
     "apparel": ["shoe", "bag", "clothing"],
     "body": ["person"],
     "background": ["background"],
+}
+# subject=animal：头部毛发/鬃毛放在 hair 阶段；装饰每张图都不同，由调用方用 decor_prompts 传入；
+# 没命中的区块都算身体毛发（见 segment_semantic_order），所以不查 body/background
+ANIMAL_STAGE_PROMPTS = {
+    "decor": [],
+    "face": ["eyes", "nose", "mouth", "ear", "face"],
+    "hair": ["mane", "head"],
+    "apparel": [],
+    "body": [],
+    "background": [],
 }
 ASSIGN_ORDER = ["decor", "face", "hair", "apparel", "body", "background"]
 # 排序：头部（脸 → 眼镜/耳环 → 头发 → 其余头部装饰）→ 身体（皮肤/其余装饰/穿戴混排，水平条带从上往下）→ other → background
@@ -84,6 +94,10 @@ class SemanticOrderGroup(BaseModel):
 class SemanticOrderRequest(BaseModel):
     image: str = Field(..., description="base64 encoded image, section paths use its pixel coordinates")
     group_list: list[SemanticOrderGroup] = Field(..., min_length=1)
+    subject: Literal["person", "animal"] = Field(
+        "person",
+        description="person：人物顺序；animal：传入的区块都视为动物及其装饰，顺序为 五官/脸 → 耳朵 → 头部毛发 → 头部装饰 → "
+                    "身体毛发和身上装饰从上到下，装饰词用 decor_prompts 传入，不传则不区分装饰")
     threshold: float = Field(0.5, ge=0, le=1)
     mask_threshold: float = Field(0.5, ge=0, le=1)
     coverage_ratio: float = Field(
@@ -523,6 +537,18 @@ def _split_head_decor(decor: list[_Group], face: list[_Group]) -> tuple[list[_Gr
             [g for g, h in zip(decor, is_head) if not h])
 
 
+def _split_animal_decor(decor: list[_Group], face: list[_Group],
+                        hair: list[_Group]) -> tuple[list[_Group], list[_Group]]:
+    """动物装饰的词不固定，只按位置分：面积加权中心高于头部最下沿的算头部装饰，其余跟身体一起排。没识别到头时全部跟身体排。"""
+    head = face + hair
+    if not head:
+        return [], list(decor)
+    head_bottom = max(float(s.box[3]) for g in head for s in g.members)
+    is_head = [_subject_center(g.members, 0, 0)[1] < head_bottom for g in decor]
+    return ([g for g, h in zip(decor, is_head) if h],
+            [g for g, h in zip(decor, is_head) if not h])
+
+
 def _order_bands(groups: list[_Group], tail: _Group | None, tol_px: float, band_ratio: float) -> list[_Group]:
     """按组顶边切成水平条带，条带从上往下；条带内从最靠上的组起步（并列时取离 tail 最近的），再就近接力。"""
     if not groups:
@@ -722,7 +748,8 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
         width, height = image.width, image.height
         diag = math.hypot(width, height)
 
-        stage_prompts = dict(DEFAULT_STAGE_PROMPTS)
+        animal = req.subject == "animal"
+        stage_prompts = dict(ANIMAL_STAGE_PROMPTS if animal else DEFAULT_STAGE_PROMPTS)
         if req.decor_prompts:
             stage_prompts["decor"] = [p.strip() for p in req.decor_prompts if p.strip()]
         if req.apparel_prompts:
@@ -751,6 +778,8 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
                 sec = _prepare_section(image_np, section, req.impure_delta_e, req.impure_dominant_ratio)
                 stage, prompt, cov = _assign(sec, unions, mask_areas, specific, tiers,
                                              req.coverage_ratio, req.nested_coverage_ratio)
+                if animal and stage == "other":
+                    stage, prompt = "body", "body"
                 sec.item["stage"] = stage
                 sec.item["semantic"] = prompt
                 sec.item["coverage"] = round(cov, 3)
@@ -765,7 +794,8 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
             sector = _sector_of(sec, center, req.sweep_sectors) if sweep and stage in SWEEP_STAGES else -1
             if sector >= 0:
                 sec.item["sector"] = sector
-            buckets[(stage, _bucket_of(stage, prompt), sector)].append(sec)
+            label = "ear" if animal and prompt == "ear" else _bucket_of(stage, prompt)
+            buckets[(stage, label, sector)].append(sec)
 
         large_area_px = width * height * req.large_area_ratio
         by_stage: dict[str, list[_Group]] = defaultdict(list)
@@ -774,7 +804,8 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
             by_stage[stage].extend(_merge_bucket(
                 secs, stage, label,
                 min_similarity=_similarity_for(req, stage, label),
-                gap_px=req.merge_gap_ratio * diag if stage in SPATIAL_MERGE_STAGES else 0,
+                gap_px=req.merge_gap_ratio * diag
+                if stage in SPATIAL_MERGE_STAGES or (animal and stage == "decor") else 0,
                 large_area_px=large_area_px,
                 block_impure=not pair,
                 sector=sector,
@@ -793,10 +824,16 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
         tail = None
         tol_px = req.order_tolerance_ratio * diag
         ordered_all: list[_Group] = []
-        head_decor, body_decor = _split_head_decor(by_stage["decor"], by_stage["face"])
-        face_decor = [g for g in head_decor if g.label in FACE_DECOR_LABELS]
-        hair_decor = [g for g in head_decor if g.label not in FACE_DECOR_LABELS]
-        for groups in (by_stage["face"], face_decor, by_stage["hair"], hair_decor):
+        if animal:
+            head_decor, body_decor = _split_animal_decor(by_stage["decor"], by_stage["face"], by_stage["hair"])
+            head_stages = ([g for g in by_stage["face"] if g.label != "ear"],
+                           [g for g in by_stage["face"] if g.label == "ear"], by_stage["hair"], head_decor)
+        else:
+            head_decor, body_decor = _split_head_decor(by_stage["decor"], by_stage["face"])
+            face_decor = [g for g in head_decor if g.label in FACE_DECOR_LABELS]
+            hair_decor = [g for g in head_decor if g.label not in FACE_DECOR_LABELS]
+            head_stages = (by_stage["face"], face_decor, by_stage["hair"], hair_decor)
+        for groups in head_stages:
             ordered = _order_stage(groups, tail, tol_px)
             ordered_all.extend(ordered)
             if ordered:
