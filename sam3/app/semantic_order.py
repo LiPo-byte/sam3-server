@@ -49,6 +49,8 @@ ANIMAL_STAGE_PROMPTS = {
     "body": [],
     "background": [],
 }
+# subject=animal：颜色相似度 >= 此值（ΔE <= 3）时不纯区块也能合并，如一只带高光、一只不带的两只角
+ANIMAL_IMPURE_SIMILARITY = 0.97
 ASSIGN_ORDER = ["decor", "face", "hair", "apparel", "body", "background"]
 # 排序：头部（脸 → 眼镜/耳环 → 头发 → 其余头部装饰）→ 身体（皮肤/其余装饰/穿戴混排，水平条带从上往下）→ other → background
 # 没识别到脸时，按细类判断哪些装饰属于头部
@@ -414,8 +416,10 @@ def _hex_to_lab(color: str) -> np.ndarray | None:
 def _merge_bucket(secs: list[_Sec], stage: str, label: str, *,
                   min_similarity: float, gap_px: float,
                   large_area_px: float, block_impure: bool, sector: int = -1,
-                  max_sections: int = 0) -> list[_Group]:
+                  max_sections: int = 0, impure_similarity: float = 1) -> list[_Group]:
     """hex 全等先成组（有空间约束时按相邻拆成连通块），再贪心合并相近色，保留面积大那组的颜色。
+
+    impure_similarity < 1 时，相似度达到它的不纯区块也能合并，合并后是否不纯以面积大的那组为准。
 
     max_sections > 0 时每组 section 数不超过它：hex 全等的组超出就按空间拆块，相近色合并超出就不合并。
     """
@@ -466,7 +470,7 @@ def _merge_bucket(secs: list[_Sec], stage: str, label: str, *,
         if s_ij < 1 and large_area_px > 0 and area[i] >= large_area_px and area[j] >= large_area_px:
             sim[i, j] = sim[j, i] = -np.inf
             continue
-        if s_ij < 1 and block_impure and (impure[i] or impure[j]):
+        if s_ij < impure_similarity and block_impure and (impure[i] or impure[j]):
             sim[i, j] = sim[j, i] = -np.inf
             continue
         if area[j] > area[i]:
@@ -474,7 +478,8 @@ def _merge_bucket(secs: list[_Sec], stage: str, label: str, *,
         groups[i].members.extend(groups[j].members)
         area[i] += area[j]
         count[i] += count[j]
-        impure[i] |= impure[j]
+        if impure_similarity >= 1 or s_ij < impure_similarity:
+            impure[i] |= impure[j]
         alive[j] = False
         if gap is not None:
             gap[i, :] = gap[:, i] = np.minimum(gap[i, :], gap[j, :])
@@ -809,7 +814,8 @@ def build_router(get_model: Callable[[], object]) -> APIRouter:
                 large_area_px=large_area_px,
                 block_impure=not pair,
                 sector=sector,
-                max_sections=req.max_sections_per_group or 0))
+                max_sections=req.max_sections_per_group or 0,
+                impure_similarity=ANIMAL_IMPURE_SIMILARITY if animal else 1))
 
         small_px = req.detect_contour_size or 0
 
