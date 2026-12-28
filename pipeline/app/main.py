@@ -55,6 +55,21 @@ TEXT_Y_GAP = 16
 # Sections that miss every instance become their own other_* instances.
 OTHER_PROMPT = "other"
 SECTION_HIT_RATIO = 0.5
+# Worn decor joins an animal when its mask comes within this share of the image diagonal of the animal's mask.
+DECOR_TOUCH_RATIO = 0.01
+ANIMAL_DECOR_PROMPT = """你是一个图像分析助手。请找出这张图里动物身上穿戴的装饰，用于后续的图像分割。
+
+要求：
+1. 只列穿在、戴在、系在或套在动物身上的东西，任何装饰都算，例如帽子、头饰、蝴蝶结、项圈、项链、眼镜、衣服、围巾、花环。
+2. 不要列动物自身的部位（如 ear、horn、antler、tail、fur），不要列动物旁边、手里或嘴里的物体，也不要列人物身上的东西。
+3. 名称必须是英文、单数、小写的短名词，1 到 2 个单词，例如 hat、bow、collar。
+4. 同一类只写一次，不要编号。
+5. 没有装饰就输出空数组。
+6. 只输出 JSON，不要输出任何解释或 Markdown 代码块标记。
+
+输出格式：
+{"objects": ["hat", "bow"]}
+"""
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -144,9 +159,14 @@ class MainRequest(BaseModel):
         False, description="maestro: after semantic ordering, merge each person's similar colors into the earliest "
                            "matching group (color_merge_delta_e, maestro_dark_delta_e); false keeps sam3's groups")
     animal_semantic_order: bool = Field(
-        True, description="maestro: foreground animal entries take inner groups and order from sam3 "
-                          "/segment_semantic_order, in the same call as foreground persons; false keeps color merge "
-                          "then area order")
+        True, description="maestro: foreground animal entries take inner groups and order from their own sam3 "
+                          "/segment_semantic_order call (subject=animal); false keeps color merge then area order")
+    animal_decor: bool = Field(
+        True, description="maestro: when qwen lists an animal, ask it again for what the animals wear (hat, bow...); "
+                          "worn decor touching an animal joins it and forms its own groups in the animal's order")
+    semantic_section_color: bool = Field(
+        True, description="maestro: sam3 /segment_semantic_order merges by the section colors sampled here, so groups "
+                          "match the output colors; false lets sam3 sample its own")
     foreground_subject_priority: bool = Field(
         True, description="maestro: foreground person-* entries rank first, then foreground animal-* entries, "
                           "each near to far, regardless of qwen type; false keeps the old type-matched priority")
@@ -406,6 +426,21 @@ def fetch_qwenvl_sections(client: httpx.Client, image: str, max_new_tokens: int)
     return resp.json()
 
 
+def fetch_animal_decor(client: httpx.Client, image: str, max_new_tokens: int) -> list[str]:
+    """Ask qwen3-vl /objects what the animals wear; returns bare names. Decor only refines the result, so a
+    failed call logs a warning and returns [] instead of failing the request."""
+    try:
+        resp = client.post(f"{QWEN3VL_URL}/objects",
+                           json={"image": image, "prompt": ANIMAL_DECOR_PROMPT, "max_new_tokens": max_new_tokens},
+                           timeout=QWEN3VL_TIMEOUT)
+        resp.raise_for_status()
+        names = resp.json().get("objects") or []
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning("animal decor skipped: %s", e)
+        return []
+    return list(dict.fromkeys(_strip_category(name.lower()) for name in names))
+
+
 def _label_point(label_pos: str) -> tuple[float, float] | None:
     try:
         x, y = (float(v) for v in str(label_pos or "").split()[:2])
@@ -474,9 +509,13 @@ def fetch_sam3_sections(client: httpx.Client, image: str, prompts: list[str]) ->
     return resp.json()
 
 
-def fetch_semantic_order(client: httpx.Client, image: str, sections: list[dict]) -> dict:
+def fetch_semantic_order(client: httpx.Client, image: str, sections: list[dict], subject: str = "person",
+                         decor_prompts: list[str] | None = None, use_section_color: bool = False) -> dict:
     """Call sam3 /segment_semantic_order with default params; returns {width, height, elapsed_ms, results}."""
-    body = {"image": image, "group_list": [{"id": 0, "section_list": []}, {"id": 1, "section_list": sections}]}
+    body = {"image": image, "group_list": [{"id": 0, "section_list": []}, {"id": 1, "section_list": sections}],
+            "subject": subject, "use_section_color": use_section_color}
+    if decor_prompts:
+        body["decor_prompts"] = decor_prompts
     try:
         resp = client.post(f"{SAM3_URL}/segment_semantic_order", json=body, timeout=SAM3_TIMEOUT)
     except httpx.TimeoutException as e:
@@ -490,14 +529,19 @@ def fetch_semantic_order(client: httpx.Client, image: str, sections: list[dict])
 
 
 def _semantic_person_groups(client: httpx.Client, image: str,
-                            sections_by_key: dict[str, list[dict]]) -> dict[str, list[dict]]:
+                            sections_by_key: dict[str, list[dict]], subject: str = "person",
+                            decor_prompts: list[str] | None = None,
+                            use_section_color: bool = False) -> dict[str, list[dict]]:
     """Inner color groups of each person entry in sam3 semantic order (face, glasses/earrings, hair, headwear,
     body top to bottom, rest). All persons go in one call; a returned group holding several persons is split
-    into one same-color group per person, keeping the returned order. A group's color is its largest section's."""
+    into one same-color group per person, keeping the returned order. A group's color is its largest section's.
+    subject="animal" does the same for animal entries (face, ears, head fur, head decor, body top to bottom)."""
     flat = [(key, section) for key, sections in sections_by_key.items() for section in sections]
-    payload = [{"path": section.get("path") or "", "label_pos": section.get("label_pos") or "", "maestro_index": i}
+    payload = [{"path": section.get("path") or "", "label_pos": section.get("label_pos") or "",
+                "delegate_color": section.get("delegate_color") or "", "maestro_index": i}
                for i, (_, section) in enumerate(flat)]
-    results = fetch_semantic_order(client, image, payload).get("results") or []
+    results = fetch_semantic_order(client, image, payload, subject, decor_prompts,
+                                   use_section_color).get("results") or []
 
     def color_group(sections: list[dict]) -> dict:
         colored = [s for s in sections if s.get("delegate_color")]
@@ -785,6 +829,33 @@ def _assign_sections(instances: list[dict], sections: list[dict], width: int, he
         })
     instances.extend(others)
     return others
+
+
+def _decor_owners(instances: list[dict], decor: list[str], width: int, height: int) -> dict[int, dict]:
+    """{id(decor instance): animal instance} for decor masks touching an animal (DECOR_TOUCH_RATIO); with several
+    animals in reach, the one with the most decor pixels near it."""
+    worn = [i for i in instances if i["prompt"] in decor]
+    if not worn:
+        return {}
+    distance = max(1, round(DECOR_TOUCH_RATIO * float(np.hypot(width, height))))
+    kernel = np.ones((2 * distance + 1, 2 * distance + 1), np.uint8)
+    near = []
+    for animal in instances:
+        raster = rasterize_path(animal.get("path") or "", width, height) \
+            if animal["prompt"].startswith("animal-") else None
+        if raster is None:
+            continue
+        x0, y0, crop = raster
+        mask = np.zeros((height, width), np.uint8)
+        mask[y0:y0 + crop.shape[0], x0:x0 + crop.shape[1]] = crop
+        near.append((animal, (0, 0, cv2.dilate(mask, kernel))))
+    owners = {}
+    for instance in worn:
+        raster = rasterize_path(instance.get("path") or "", width, height)
+        shares = [_overlap_ratio(raster, zone) for _, zone in near]
+        if shares and max(shares) > 0:
+            owners[id(instance)] = near[int(np.argmax(shares))][0]
+    return owners
 
 
 def _instance_depth(path: str, depth: np.ndarray, inset: int = 2) -> float | None:
@@ -1090,7 +1161,14 @@ def maestro(req: MainRequest, request: Request):
     object_names: dict[str, str] = {}
     for name in qwenvl_config.get("objects") or []:
         object_names.setdefault(_strip_category(name), name)
-    prompts = [name for name in object_names if name != TEXT_PROMPT]
+    decor_start = time.time()
+    animal_decor = fetch_animal_decor(request.app.state.client, req.image, req.qwenvl_max_new_tokens) \
+        if req.animal_decor and any(name.startswith("animal-") for name in object_names.values()) else []
+    # A decor name may also be a listed object (wreath), but never an animal, a person or the text.
+    animal_decor = [name for name in animal_decor
+                    if name != TEXT_PROMPT and not object_names.get(name, "").startswith(CATEGORY_PREFIXES)]
+    decor_ms = int((time.time() - decor_start) * 1000)
+    prompts = [name for name in dict.fromkeys([*object_names, *animal_decor]) if name != TEXT_PROMPT]
     sam3_start = time.time()
     sam3_config = fetch_sam3_sections(request.app.state.client, req.image, prompts) if prompts else {
         "width": image.width, "height": image.height, "elapsed_ms": 0, "results": []}
@@ -1113,6 +1191,10 @@ def maestro(req: MainRequest, request: Request):
             "box": result.get("box"),
             "path": result.get("path"),
         })
+    # Decor away from every animal is kept only when qwen also listed it as an object.
+    decor_owners = _decor_owners(instances, animal_decor, image.width, image.height)
+    instances = [i for i in instances
+                 if id(i) in decor_owners or i["prompt"] not in animal_decor or i["prompt"] in object_names]
 
     hisam_start = time.time()
     hisam_config = fetch_hisam_sections(request.app.state.client, req.image, [])
@@ -1122,6 +1204,12 @@ def maestro(req: MainRequest, request: Request):
     other_instances = _assign_sections(
         instances, _config_sections(req.config), image.width, image.height, req.text_attach_distance,
         req.subject_tag_ratio)
+    # Worn decor the tag rule left alone (a wreath outside the dog's mask) joins the animal it touches.
+    for instance in instances:
+        owner = decor_owners.get(id(instance))
+        if owner is not None:
+            owner["section_list"].extend(instance["section_list"])
+            instance["section_list"] = []
     if req.text_bbox_attach:
         _attach_other_in_text_bbox(instances, image.width, image.height)
 
@@ -1195,17 +1283,21 @@ def maestro(req: MainRequest, request: Request):
     image_type = qwenvl_config.get("type")
     summaries = {key: _summarize_sections(entry["weights"]) for key, entry in entries.items()}
     # Foreground person entries, and with animal_semantic_order foreground animal entries, take their inner
-    # groups and order from one sam3 semantic-order call; others merge here.
+    # groups and order from sam3 semantic order, one call per kind; others merge here.
     person_keys = [key for key, entry in entries.items()
                    if entry["prompt"].startswith("person-") and summaries[key][0] == "foreground"]
     animal_keys = [key for key, entry in entries.items()
                    if req.animal_semantic_order and entry["prompt"].startswith("animal-")
                    and summaries[key][0] == "foreground"]
-    semantic_keys = person_keys + animal_keys
     semantic_start = time.time()
     semantic_groups = _semantic_person_groups(
-        request.app.state.client, req.image, {key: entries[key]["sections"] for key in semantic_keys}) \
-        if semantic_keys else {}
+        request.app.state.client, req.image, {key: entries[key]["sections"] for key in person_keys},
+        use_section_color=req.semantic_section_color) \
+        if person_keys else {}
+    if animal_keys:
+        semantic_groups.update(_semantic_person_groups(
+            request.app.state.client, req.image, {key: entries[key]["sections"] for key in animal_keys},
+            "animal", animal_decor, req.semantic_section_color))
     semantic_ms = int((time.time() - semantic_start) * 1000)
     ranked = []
     section_entry: dict[int, str] = {}
@@ -1263,12 +1355,12 @@ def maestro(req: MainRequest, request: Request):
 
     elapsed_ms = int((time.time() - start) * 1000)
     logger.info("maestro %dx%d type=%s objects=%d instances=%d text=%d other=%d foreground=%d entries=%d groups=%d "
-                "small=%d persons=%d animals=%d qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
+                "small=%d persons=%d animals=%d decor=%d qwenvl=%dms decor_qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
                 image.width, image.height, image_type, len(qwenvl_config.get("objects") or []), len(instances),
                 len(text_instances), len(other_instances),
                 sum(i.get("matting_type") == "foreground" for i in instances), len(entry_list), len(group_list) - 1,
-                len(small), len(person_keys), len(animal_keys), qwenvl_ms, sam3_ms, hisam_ms, birefnet_ms, depth_ms,
-                semantic_ms, elapsed_ms)
+                len(small), len(person_keys), len(animal_keys), len(animal_decor), qwenvl_ms, decor_ms, sam3_ms,
+                hisam_ms, birefnet_ms, depth_ms, semantic_ms, elapsed_ms)
 
     if not req.debug:
         return {**req.config, "group_list": group_list}
@@ -1276,6 +1368,7 @@ def maestro(req: MainRequest, request: Request):
         **req.config,
         "group_list": group_list,
         "qwenvl_config": qwenvl_config,
+        "animal_decor": animal_decor,
         "instances": instances,
         "entries": entry_list,
         "birefnet_mask": birefnet_mask,
