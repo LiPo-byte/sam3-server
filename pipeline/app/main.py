@@ -50,6 +50,10 @@ CATEGORY_PREFIXES = ("animal-", "person-")
 # sam3 does not find text; hisam stroke components become text instances instead.
 TEXT_PROMPT = "text"
 TEXT_MIN_AREA = 4
+# hisam marks only the front face of 3D letters; sam3 finds whole letters, sides included, with this prompt.
+WORD_PROMPT = "word"
+# A sam3 word mask counts as text only when at least this share of it is hisam strokes.
+WORD_STROKE_RATIO = 0.3
 # Same-color text stays one group only while neighbouring sections' vertical gap is within this many px.
 TEXT_Y_GAP = 16
 # Sections that miss every instance become their own other_* instances.
@@ -150,6 +154,9 @@ class MainRequest(BaseModel):
     text_bbox_attach: bool = Field(
         True, description="maestro: an other section whose whole path lies inside one text bbox joins that text "
                           "and is sorted with the text")
+    text_word_attach: bool = Field(
+        True, description="maestro: other sections with more than half their area inside a sam3 'word' mask that "
+                          "covers text strokes (the sides of 3D letters) join the nearest text; false disables")
     small_region_rules: bool = Field(
         True, description="maestro: apply cvat submit rules to the sections listed in config detect_smaller_regions: "
                           "no group of only small sections; with >= 12 groups, each of the first/last 10 groups has "
@@ -741,6 +748,54 @@ def _attach_other_in_text_bbox(instances: list[dict], width: int, height: int) -
         owner["section_list"].append(section)
 
 
+def _attach_other_in_words(instances: list[dict], word_paths: list[str], width: int, height: int) -> int:
+    """Other sections with more than half their area inside the sam3 word masks (sides of 3D letters) join the
+    text whose strokes are nearest to most of their pixels. Word masks with less than WORD_STROKE_RATIO of
+    hisam strokes are ignored. Returns how many sections moved."""
+    texts = [instance for instance in instances if instance.get("prompt") == TEXT_PROMPT]
+    if not texts or not word_paths:
+        return 0
+    owners = np.zeros((height, width), np.int32)
+    for index, text in enumerate(texts, 1):
+        raster = rasterize_path(text.get("path") or "", width, height)
+        if raster is not None:
+            x0, y0, crop = raster
+            owners[y0:y0 + crop.shape[0], x0:x0 + crop.shape[1]][crop > 0] = index
+    words = np.zeros((height, width), np.uint8)
+    for path in word_paths:
+        raster = rasterize_path(path or "", width, height)
+        if raster is None:
+            continue
+        x0, y0, crop = raster
+        inside = crop > 0
+        strokes = owners[y0:y0 + crop.shape[0], x0:x0 + crop.shape[1]] > 0
+        if inside.any() and strokes[inside].mean() >= WORD_STROKE_RATIO:
+            words[y0:y0 + crop.shape[0], x0:x0 + crop.shape[1]][inside] = 1
+    if not words.any():
+        return 0
+    # Label of the nearest stroke pixel for every pixel, then that stroke pixel's text.
+    _, labels = cv2.distanceTransformWithLabels((owners == 0).astype(np.uint8), cv2.DIST_L2, 5,
+                                                labelType=cv2.DIST_LABEL_PIXEL)
+    label_owner = np.zeros(int(labels.max()) + 1, np.int32)
+    label_owner[labels[owners > 0]] = owners[owners > 0]
+    moved = 0
+    for instance in instances:
+        if instance.get("prompt") != OTHER_PROMPT:
+            continue
+        kept = []
+        for section in instance.get("section_list") or []:
+            raster = rasterize_path(section.get("path") or "", width, height)
+            if _overlap_ratio(raster, (0, 0, words)) <= SECTION_HIT_RATIO:
+                kept.append(section)
+                continue
+            x0, y0, crop = raster
+            nearest = label_owner[labels[y0:y0 + crop.shape[0], x0:x0 + crop.shape[1]][crop > 0]]
+            texts[int(np.bincount(nearest).argmax()) - 1]["section_list"].append(section)
+            moved += 1
+        instance["section_list"] = kept
+    return moved
+
+
 def _tag_subject(sections: list[dict], subjects: list[tuple[dict, tuple]], ratio: float, width: int,
                  height: int) -> dict | None:
     """The person-*/animal-* instance holding more than `ratio` of the sections' total area, else None.
@@ -1169,11 +1224,18 @@ def maestro(req: MainRequest, request: Request):
                     if name != TEXT_PROMPT and not object_names.get(name, "").startswith(CATEGORY_PREFIXES)]
     decor_ms = int((time.time() - decor_start) * 1000)
     prompts = [name for name in dict.fromkeys([*object_names, *animal_decor]) if name != TEXT_PROMPT]
+    if req.text_word_attach and WORD_PROMPT not in prompts:
+        prompts.append(WORD_PROMPT)
     sam3_start = time.time()
     sam3_config = fetch_sam3_sections(request.app.state.client, req.image, prompts) if prompts else {
         "width": image.width, "height": image.height, "elapsed_ms": 0, "results": []}
     sam3_ms = int((time.time() - sam3_start) * 1000)
     results = sam3_config.get("results") or []
+    # Word masks only extend the hisam text (_attach_other_in_words), they are never instances of their own.
+    word_paths = []
+    if req.text_word_attach:
+        word_paths = [result.get("path") or "" for result in results if result["prompt"] == WORD_PROMPT]
+        results = [result for result in results if result["prompt"] != WORD_PROMPT]
     for result in results:
         result["prompt"] = object_names.get(result["prompt"], result["prompt"])
     counts: dict[str, int] = {}
@@ -1212,6 +1274,7 @@ def maestro(req: MainRequest, request: Request):
             instance["section_list"] = []
     if req.text_bbox_attach:
         _attach_other_in_text_bbox(instances, image.width, image.height)
+    word_attached = _attach_other_in_words(instances, word_paths, image.width, image.height)
 
     birefnet_start = time.time()
     birefnet_mask = fetch_birefnet_mask(request.app.state.client, req.image)
@@ -1354,10 +1417,10 @@ def maestro(req: MainRequest, request: Request):
                   for rank, key, tags, matting_type, entry_depth, _ in ranked]
 
     elapsed_ms = int((time.time() - start) * 1000)
-    logger.info("maestro %dx%d type=%s objects=%d instances=%d text=%d other=%d foreground=%d entries=%d groups=%d "
+    logger.info("maestro %dx%d type=%s objects=%d instances=%d text=%d word_attached=%d other=%d foreground=%d entries=%d groups=%d "
                 "small=%d persons=%d animals=%d decor=%d qwenvl=%dms decor_qwenvl=%dms sam3=%dms hisam=%dms birefnet=%dms depth=%dms semantic=%dms total=%dms",
                 image.width, image.height, image_type, len(qwenvl_config.get("objects") or []), len(instances),
-                len(text_instances), len(other_instances),
+                len(text_instances), word_attached, len(other_instances),
                 sum(i.get("matting_type") == "foreground" for i in instances), len(entry_list), len(group_list) - 1,
                 len(small), len(person_keys), len(animal_keys), len(animal_decor), qwenvl_ms, decor_ms, sam3_ms,
                 hisam_ms, birefnet_ms, depth_ms, semantic_ms, elapsed_ms)
