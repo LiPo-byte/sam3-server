@@ -27,13 +27,13 @@ DEFAULT_PROMPT = """你是一个图像分析助手。请分析这张涂色图，
 3. 同一类物体只写一次，不要编号（写 tree，不写 tree1、tree2）。
 4. 不要漏掉大面积的背景区域，例如 sky、ground、grass、water、wall、floor。
 5. subject 是画面的主体，也就是最吸引注意力的物体，通常 1 到 2 个，必须同时出现在 objects 里。
-6. type 只能从这几个值里选一个：animal、person、landscape、object、abstract。
+6. type 只能从这几个值里选一个：animal、person、landscape、object、abstract、text。
    - animal：主体是动物
    - person：主体是人物
    - landscape：风景，没有明显的单一主体
+   - text: 主题是艺术文字
    - object：主体是物品，如食物、交通工具、建筑
    - abstract：抽象图案或曼陀罗，没有可命名的具体物体
-   - text：文字，主体是文字或者艺术字体。
 7. 如果 type 是 abstract，subject 和 objects 可以为空数组。
 8. 只输出 JSON，不要输出任何解释或 Markdown 代码块标记。
 9. 不管 type 是什么，动物和人物都要加类别前缀，subject 和 objects 里写法一致：
@@ -42,8 +42,7 @@ DEFAULT_PROMPT = """你是一个图像分析助手。请分析这张涂色图，
    - 其他物体不加前缀，例如 tree、sky、house。
 
 输出格式：
-{"type": "animal", "subject": ["animal-dog"], "objects": ["animal-dog", "person-girl", "grass", "tree", "cloud", "sky"]}
-"""
+{"type": "animal", "subject": ["animal-dog"], "objects": ["animal-dog", "person-girl", "grass", "tree", "cloud", "sky"]}"""
 
 MAX_SIDE = 1280
 ALLOWED_TYPES = {"animal", "person", "landscape", "object", "abstract", "text"}
