@@ -18,7 +18,7 @@ from app.svg_raster import rasterize_path
 from app.color import _rgb_to_lab, _delta_e2000
 
 from .recolor import Sampler
-from .small_regions import ADJACENT_GAP_RATIO, apply_small_region_rules, normalize_path, small_paths
+from .small_regions import ADJACENT_GAP_RATIO, _split_spatial, apply_small_region_rules, normalize_path, small_paths
 from .svg_path import mask_to_svg_path
 from .svg_raster import rasterize_path
 
@@ -162,6 +162,9 @@ class MainRequest(BaseModel):
                           "no group of only small sections; with >= 12 groups, each of the first/last 10 groups has "
                           "at most 10 sections, groups with small sections stay out of the first/last 5 and at most "
                           "2 in a row; no effect when the config has no detect_smaller_regions")
+    max_sections_per_group: int = Field(
+        30, ge=0, description="maestro: no color group has more sections than this: similar colors stop merging once "
+                              "it is reached, only identical colors are split by position; 0 disables")
     person_merge_in_order: bool = Field(
         False, description="maestro: after semantic ordering, merge each person's similar colors into the earliest "
                            "matching group (color_merge_delta_e, maestro_dark_delta_e); false keeps sam3's groups")
@@ -267,6 +270,29 @@ def _split_text_ygap(color_groups: list[dict], boxes: dict[int, np.ndarray],
         for members in clusters.values():
             split.append({"delegate_color": group["delegate_color"], "section_list": members})
     return split
+
+
+def _cap_color_groups(color_groups: list[dict], max_sections: int, threshold: float, dark_l: float,
+                      dark_threshold: float, boxes: dict[int, np.ndarray]) -> list[dict]:
+    """Regroup only the color groups with more than `max_sections` sections, in place in the order.
+
+    Such a group falls back to its identical colors (split by position when still too large), which merge again
+    by similarity, largest section first, as long as the result fits. 0 disables."""
+    if max_sections <= 0:
+        return color_groups
+    capped = []
+    for group in color_groups:
+        if len(group["section_list"]) <= max_sections:
+            capped.append(group)
+            continue
+        by_color: dict[str, list[dict]] = {}
+        for section in group["section_list"]:
+            by_color.setdefault(section.get("delegate_color") or "", []).append(section)
+        units = [{"delegate_color": color, "section_list": chunk} for color, members in by_color.items()
+                 for chunk in _split_spatial(members, max_sections, boxes)]
+        units.sort(key=lambda g: -max(s.get("area") or 0 for s in g["section_list"]))
+        capped.extend(_merge_in_order(units, threshold, dark_l, dark_threshold, max_sections))
+    return capped
 
 
 def _attach_to_neighbors(instances: dict[str, tuple[int, list[dict]]], others: list[tuple[int, dict]],
@@ -517,12 +543,15 @@ def fetch_sam3_sections(client: httpx.Client, image: str, prompts: list[str]) ->
 
 
 def fetch_semantic_order(client: httpx.Client, image: str, sections: list[dict], subject: str = "person",
-                         decor_prompts: list[str] | None = None, use_section_color: bool = False) -> dict:
+                         decor_prompts: list[str] | None = None, use_section_color: bool = False,
+                         max_sections: int = 0) -> dict:
     """Call sam3 /segment_semantic_order with default params; returns {width, height, elapsed_ms, results}."""
     body = {"image": image, "group_list": [{"id": 0, "section_list": []}, {"id": 1, "section_list": sections}],
             "subject": subject, "use_section_color": use_section_color}
     if decor_prompts:
         body["decor_prompts"] = decor_prompts
+    if max_sections > 0:
+        body["max_sections_per_group"] = max_sections
     try:
         resp = client.post(f"{SAM3_URL}/segment_semantic_order", json=body, timeout=SAM3_TIMEOUT)
     except httpx.TimeoutException as e:
@@ -538,7 +567,7 @@ def fetch_semantic_order(client: httpx.Client, image: str, sections: list[dict],
 def _semantic_person_groups(client: httpx.Client, image: str,
                             sections_by_key: dict[str, list[dict]], subject: str = "person",
                             decor_prompts: list[str] | None = None,
-                            use_section_color: bool = False) -> dict[str, list[dict]]:
+                            use_section_color: bool = False, max_sections: int = 0) -> dict[str, list[dict]]:
     """Inner color groups of each person entry in sam3 semantic order (face, glasses/earrings, hair, headwear,
     body top to bottom, rest). All persons go in one call; a returned group holding several persons is split
     into one same-color group per person, keeping the returned order. A group's color is its largest section's.
@@ -548,7 +577,7 @@ def _semantic_person_groups(client: httpx.Client, image: str,
                 "delegate_color": section.get("delegate_color") or "", "maestro_index": i}
                for i, (_, section) in enumerate(flat)]
     results = fetch_semantic_order(client, image, payload, subject, decor_prompts,
-                                   use_section_color).get("results") or []
+                                   use_section_color, max_sections).get("results") or []
 
     def color_group(sections: list[dict]) -> dict:
         colored = [s for s in sections if s.get("delegate_color")]
@@ -960,10 +989,11 @@ def _depth_cluster_keys(members: list[dict], base: str, delta: float) -> dict[in
 
 
 def _merge_in_order(color_groups: list[dict], threshold: float, dark_l: float,
-                    dark_threshold: float) -> list[dict]:
+                    dark_threshold: float, max_sections: int = 0) -> list[dict]:
     """Merge similar colors across already ordered groups: walking in order, a group joins the closest earlier
     group under the threshold (dark rule as in _merge_color), so the merged group stays where that color first
-    appears and keeps its color. Groups without a color are kept as they are."""
+    appears and keeps its color. Groups without a color are kept as they are. With max_sections > 0 a group
+    only joins one it fits into without exceeding that many sections."""
     reps: list[tuple[np.ndarray, dict]] = []
     kept = []
     for group in color_groups:
@@ -973,6 +1003,8 @@ def _merge_in_order(color_groups: list[dict], threshold: float, dark_l: float,
         color = _rgb_to_lab([hex_to_rgb(group["delegate_color"])])[0]
         target, best = None, None
         for rep_lab, rep_group in reps:
+            if max_sections > 0 and len(rep_group["section_list"]) + len(group["section_list"]) > max_sections:
+                continue
             limit = max(threshold, dark_threshold) if color[0] < dark_l and rep_lab[0] < dark_l else threshold
             dist = float(_delta_e2000(color[None, :], rep_lab[None, :])[0])
             if dist < limit and (best is None or dist < best):
@@ -986,13 +1018,14 @@ def _merge_in_order(color_groups: list[dict], threshold: float, dark_l: float,
 
 
 def _merge_background_bands(ranked: list[tuple], band_delta: float, threshold: float, dark_l: float,
-                            dark_threshold: float, background_tier: int = 3) -> None:
+                            dark_threshold: float, background_tier: int = 3, max_sections: int = 0) -> None:
     """Merge similar colors across background entries (already near to far) of one depth band.
 
     Walking near to far, a band takes every entry within band_delta of its nearest entry. Inside a band a color
     group joins the closest earlier group under the threshold (dark rule as in _merge_color), so the merged group
     stays where that color first appears. color_groups lists in `ranked` are edited in place.
     background_tier is 3 by default, or 4 when foreground_subject_priority inserts an animal tier.
+    With max_sections > 0 a group only joins one it fits into without exceeding that many sections.
     """
     reps: list[tuple[np.ndarray, dict]] = []
     started, anchor = False, None
@@ -1009,6 +1042,8 @@ def _merge_background_bands(ranked: list[tuple], band_delta: float, threshold: f
             color = _rgb_to_lab([hex_to_rgb(group["delegate_color"])])[0]
             target, best = None, None
             for rep_lab, rep_group in reps:
+                if max_sections > 0 and len(rep_group["section_list"]) + len(group["section_list"]) > max_sections:
+                    continue
                 limit = max(threshold, dark_threshold) if color[0] < dark_l and rep_lab[0] < dark_l else threshold
                 dist = float(_delta_e2000(color[None, :], rep_lab[None, :])[0])
                 if dist < limit and (best is None or dist < best):
@@ -1355,12 +1390,12 @@ def maestro(req: MainRequest, request: Request):
     semantic_start = time.time()
     semantic_groups = _semantic_person_groups(
         request.app.state.client, req.image, {key: entries[key]["sections"] for key in person_keys},
-        use_section_color=req.semantic_section_color) \
+        use_section_color=req.semantic_section_color, max_sections=req.max_sections_per_group) \
         if person_keys else {}
     if animal_keys:
         semantic_groups.update(_semantic_person_groups(
             request.app.state.client, req.image, {key: entries[key]["sections"] for key in animal_keys},
-            "animal", animal_decor, req.semantic_section_color))
+            "animal", animal_decor, req.semantic_section_color, req.max_sections_per_group))
     semantic_ms = int((time.time() - semantic_start) * 1000)
     ranked = []
     section_entry: dict[int, str] = {}
@@ -1371,12 +1406,18 @@ def maestro(req: MainRequest, request: Request):
                              req.foreground_subject_priority)
         threshold = req.background_delta_e if rank[0] == background_tier or key == TEXT_KEY else req.color_merge_delta_e
         if key in semantic_groups:
-            color_groups = _merge_in_order(semantic_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e) \
+            color_groups = _merge_in_order(semantic_groups[key], threshold, req.dark_l_max, req.maestro_dark_delta_e,
+                                           req.max_sections_per_group) \
                 if req.person_merge_in_order and key in person_keys else semantic_groups[key]
+            color_groups = _cap_color_groups(color_groups, req.max_sections_per_group, threshold, req.dark_l_max,
+                                             req.maestro_dark_delta_e, boxes)
         else:
             color_groups = _merge_color(entry["sections"], threshold, req.dark_l_max, req.maestro_dark_delta_e)
             if key == TEXT_KEY:
                 color_groups = _split_text_ygap(color_groups, boxes)
+            color_groups = _cap_color_groups(color_groups, req.max_sections_per_group, threshold, req.dark_l_max,
+                                             req.maestro_dark_delta_e, boxes)
+            if key == TEXT_KEY:
                 color_groups.sort(key=lambda g: min(tops[id(s)] for s in g["section_list"]))
             else:
                 color_groups.sort(key=lambda g: -sum(s["area"] for s in g["section_list"]))
@@ -1384,7 +1425,7 @@ def maestro(req: MainRequest, request: Request):
         section_entry.update((id(s), key) for s in entry["sections"])
     ranked.sort(key=lambda item: item[0])
     _merge_background_bands(ranked, req.background_band_delta, req.background_delta_e,
-                            req.dark_l_max, req.maestro_dark_delta_e, background_tier)
+                            req.dark_l_max, req.maestro_dark_delta_e, background_tier, req.max_sections_per_group)
 
     # Output always starts with exactly one empty head group: reuse the input's if it has one.
     head_given = not config.group_list[0].section_list
@@ -1396,7 +1437,8 @@ def maestro(req: MainRequest, request: Request):
             return normalize_path(section.get("path")) in small
 
         apply_small_region_rules(ordered, is_small, boxes, section_entry,
-                                 ADJACENT_GAP_RATIO * float(np.hypot(image.width, image.height)))
+                                 ADJACENT_GAP_RATIO * float(np.hypot(image.width, image.height)),
+                                 max_sections=req.max_sections_per_group)
         if req.debug:
             for color_group in ordered:
                 for s in color_group["section_list"]:

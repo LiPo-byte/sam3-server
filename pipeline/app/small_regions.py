@@ -83,8 +83,11 @@ def _closest_target(color: str | None, sections: list[dict], targets: list[dict]
 
 
 def _absorb_small_groups(groups: list[dict], is_small: IsSmall, boxes: dict[int, np.ndarray],
-                         entry_of: dict[int, str], gap_px: float) -> None:
-    """全是小色块的组并入别的组（见 _closest_target），目标沿用自己的颜色和位置。"""
+                         entry_of: dict[int, str], gap_px: float, max_sections: int = 0) -> None:
+    """全是小色块的组并入别的组（见 _closest_target），目标沿用自己的颜色和位置。
+
+    max_sections > 0 时只并进装得下的组；没有组装得下整组时逐个并，所有组都满了才允许超出。
+    """
     victims = sorted((g for g in groups if g["section_list"] and all(is_small(s) for s in g["section_list"])),
                      key=lambda g: sum(s.get("area") or 0 for s in g["section_list"]))
     victim_ids = {id(g) for g in victims}
@@ -92,8 +95,12 @@ def _absorb_small_groups(groups: list[dict], is_small: IsSmall, boxes: dict[int,
         targets = [t for t in groups if id(t) not in victim_ids]
         if not targets:
             continue
-        target = _closest_target(g.get("delegate_color"), g["section_list"], targets, boxes, entry_of, gap_px)
-        target["section_list"].extend(g["section_list"])
+        whole = [t for t in targets
+                 if max_sections <= 0 or len(t["section_list"]) + len(g["section_list"]) <= max_sections]
+        for secs in [g["section_list"]] if whole else [[s] for s in g["section_list"]]:
+            room = whole or [t for t in targets if len(t["section_list"]) < max_sections] or targets
+            target = _closest_target(g.get("delegate_color"), secs, room, boxes, entry_of, gap_px)
+            target["section_list"].extend(secs)
         # dict 的 remove 按值比较，同色同内容的两组会删错，按身份删
         del groups[next(i for i, x in enumerate(groups) if x is g)]
 
@@ -154,10 +161,12 @@ def _in_edge(pos: int, n: int) -> bool:
 
 
 def _spill_small(secs: list[dict], src: dict, ordered: list[dict], skip_ids: set[int], is_small: IsSmall,
-                 boxes: dict[int, np.ndarray], entry_of: dict[int, str], gap_px: float) -> list[dict]:
+                 boxes: dict[int, np.ndarray], entry_of: dict[int, str], gap_px: float,
+                 max_sections: int = 0) -> list[dict]:
     """小色块逐个并到别的组（见 _closest_target），返回没地方放的。
 
-    目标不在前/后 EDGE_NO_SMALL 个位置、不是全小色块组，在首尾 EDGE_SPAN 内的不超 EDGE_MAX_SECTIONS。
+    目标不在前/后 EDGE_NO_SMALL 个位置、不是全小色块组，在首尾 EDGE_SPAN 内的不超 EDGE_MAX_SECTIONS，
+    max_sections > 0 时其余的不超 max_sections。
     """
     n = len(ordered)
     left: list[dict] = []
@@ -167,6 +176,8 @@ def _spill_small(secs: list[dict], src: dict, ordered: list[dict], skip_ids: set
             pos = i + 1
             if id(t) in skip_ids or pos <= EDGE_NO_SMALL or pos > n - EDGE_NO_SMALL \
                     or all(is_small(m) for m in t["section_list"]):
+                continue
+            if max_sections > 0 and len(t["section_list"]) >= max_sections:
                 continue
             if not _in_edge(pos, n) or len(t["section_list"]) < EDGE_MAX_SECTIONS:
                 cands.append(t)
@@ -178,29 +189,60 @@ def _spill_small(secs: list[dict], src: dict, ordered: list[dict], skip_ids: set
     return left
 
 
-def _split_edges(ordered: list[dict], is_small: IsSmall, boxes: dict[int, np.ndarray],
-                 entry_of: dict[int, str], gap_px: float) -> bool:
-    """前/后 EDGE_SPAN 个位置上 section 数超过 EDGE_MAX_SECTIONS 的组，原地按空间拆开（同色，连续排）。
+def _split_edge_group(ordered: list[dict], i: int, slots: int, at_tail: bool, is_small: IsSmall,
+                      boxes: dict[int, np.ndarray], entry_of: dict[int, str], gap_px: float,
+                      max_sections: int = 0) -> int:
+    """原地拆开 ordered[i]（同色，连续排），返回拆成几组。slots 是从它起（at_tail 时到它为止）还受限的位置数。
 
-    非小色块不够分时，多出的小色块并到别的组（见 _spill_small），实在没地方放才单独成块。
+    只切出填满 slots 个位置的块，其余 section（含全部小色块）合成一组留在受限范围外，at_tail 时排在块前面。
+    整组拆完也填不满 slots 时全部拆开；非小色块不够分时，多出的小色块并到别的组（见 _spill_small），
+    实在没地方放才单独成块。
+    """
+    g = ordered[i]
+    secs = g["section_list"]
+    large = [s for s in secs if not is_small(s)]
+    chunks = _split_spatial(large, EDGE_MAX_SECTIONS, boxes) if large else []
+    if len(chunks) > slots:
+        edge = chunks[-slots:] if at_tail else chunks[:slots]
+        edge_ids = {id(s) for c in edge for s in c}
+        rest = [s for s in secs if id(s) not in edge_ids]
+        parts = [{**g, "section_list": c} for c in ([rest, *edge] if at_tail else [*edge, rest])]
+        ordered[i:i + 1] = parts
+        return len(parts)
+    chunks, overflow = _split_keep_large(secs, EDGE_MAX_SECTIONS, is_small, boxes)
+    parts = [{**g, "section_list": c} for c in chunks]
+    ordered[i:i + 1] = parts
+    left = _spill_small(overflow, g, ordered, {id(p) for p in parts}, is_small, boxes, entry_of, gap_px,
+                        max_sections)
+    extra = [{**g, "section_list": c}
+             for c in (_split_spatial(left, EDGE_MAX_SECTIONS, boxes) if left else [])]
+    ordered[i + len(parts):i + len(parts)] = extra
+    return len(parts) + len(extra)
+
+
+def _split_edges(ordered: list[dict], is_small: IsSmall, boxes: dict[int, np.ndarray],
+                 entry_of: dict[int, str], gap_px: float, max_sections: int = 0) -> bool:
+    """前/后 EDGE_SPAN 个位置上 section 数超过 EDGE_MAX_SECTIONS 的组，只拆受限的位置（见 _split_edge_group）。
+
+    前段从前往后、后段从后往前，拆分让组数变多时剩余的受限位置数仍然准确。
     """
     changed = False
     i = 0
-    while i < len(ordered):
-        pos, n = i + 1, len(ordered)
-        g = ordered[i]
-        if _in_edge(pos, n) and len(g["section_list"]) > EDGE_MAX_SECTIONS:
-            chunks, overflow = _split_keep_large(g["section_list"], EDGE_MAX_SECTIONS, is_small, boxes)
-            parts = [{**g, "section_list": c} for c in chunks]
-            ordered[i:i + 1] = parts
-            left = _spill_small(overflow, g, ordered, {id(p) for p in parts}, is_small, boxes, entry_of, gap_px)
-            extra = [{**g, "section_list": c}
-                     for c in (_split_spatial(left, EDGE_MAX_SECTIONS, boxes) if left else [])]
-            ordered[i + len(parts):i + len(parts)] = extra
+    while i < min(EDGE_SPAN, len(ordered)):
+        if len(ordered[i]["section_list"]) > EDGE_MAX_SECTIONS:
+            i += _split_edge_group(ordered, i, EDGE_SPAN - i, False, is_small, boxes, entry_of, gap_px, max_sections)
             changed = True
-            i += len(parts) + len(extra)
-            continue
-        i += 1
+        else:
+            i += 1
+    after = 0
+    while after < EDGE_SPAN and len(ordered) - 1 - after >= EDGE_SPAN:
+        i = len(ordered) - 1 - after
+        if len(ordered[i]["section_list"]) > EDGE_MAX_SECTIONS:
+            after += _split_edge_group(ordered, i, EDGE_SPAN - after, True, is_small, boxes, entry_of, gap_px,
+                                       max_sections)
+            changed = True
+        else:
+            after += 1
     return changed
 
 
@@ -245,13 +287,14 @@ def _place_small_groups(ordered: list[dict], is_small: IsSmall) -> bool:
 
 
 def apply_small_region_rules(ordered: list[dict], is_small: IsSmall, boxes: dict[int, np.ndarray],
-                             entry_of: dict[int, str], gap_px: float, max_rounds: int = 5) -> None:
+                             entry_of: dict[int, str], gap_px: float, max_rounds: int = 5,
+                             max_sections: int = 0) -> None:
     """ordered 是排好序的组（不含首个空组），原地修改。拆分会让位置后移、挪位会把大组提到前面，两步交替到稳定。"""
-    _absorb_small_groups(ordered, is_small, boxes, entry_of, gap_px)
+    _absorb_small_groups(ordered, is_small, boxes, entry_of, gap_px, max_sections)
     if len(ordered) < EDGE_MIN_GROUPS:
         return
     for _ in range(max_rounds):
-        changed = _split_edges(ordered, is_small, boxes, entry_of, gap_px)
+        changed = _split_edges(ordered, is_small, boxes, entry_of, gap_px, max_sections)
         changed = _place_small_groups(ordered, is_small) or changed
         if not changed:
             break
